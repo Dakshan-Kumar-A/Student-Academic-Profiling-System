@@ -130,8 +130,12 @@ export const placementAPI = {
   createDrive: (data) => api.post('/placement/drives', data),
   updateDrive: (id, data) => api.put(`/placement/drives/${id}`, data),
   deleteDrive: (id) => api.delete(`/placement/drives/${id}`),
+  getVolunteerCandidates: (params) => api.get('/placement/volunteers/candidates', { params }),
+  updateDriveVolunteers: (driveId, data) => api.put(`/placement/drives/${driveId}/volunteers`, data),
+  markStudentPlaced: (studentId, data) => api.post(`/placement/students/${studentId}/mark-placed`, data),
   getEvaluations: (driveId) => api.get(`/placement/drives/${driveId}/evaluations`),
   updateEvaluation: (driveId, data) => api.put(`/placement/drives/${driveId}/evaluations`, data),
+  bulkUpdateEvaluations: (driveId, data) => api.put(`/placement/drives/${driveId}/evaluations/bulk`, data),
   updateDriveRounds: (driveId, data) => api.put(`/placement/drives/${driveId}/rounds`, data),
   getUnwillingnessForm: () => api.get('/placement/unwillingness/form'),
   saveUnwillingnessForm: (data) => api.post('/placement/unwillingness/form', data),
@@ -147,6 +151,19 @@ export const placementAPI = {
   replyChannelMessage: (id, data) => api.post(`/placement/communication/messages/${id}/reply`, data),
 };
 
+// Helper to download raw blob responses as clean file downloads
+export const triggerBlobDownload = (data, defaultFilename = 'export.xlsx') => {
+  const blob = data instanceof Blob ? data : new Blob([data]);
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', defaultFilename);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.URL.revokeObjectURL(url);
+};
+
 // 5 System Excels Engine endpoints
 export const excelAPI = {
   downloadExcel1_QSGauge: (params) => api.get('/excels/1-qs-gauge', { params, responseType: 'blob' }),
@@ -154,6 +171,16 @@ export const excelAPI = {
   downloadExcel3_Drives: (params) => api.get('/excels/3-drives-detail', { params, responseType: 'blob' }),
   downloadExcel4_Master: (params) => api.get('/excels/4-master-tracking', { params, responseType: 'blob' }),
   downloadExcel5_UnwillingnessPlaced: (params) => api.get('/excels/5-unwillingness-and-placed', { params, responseType: 'blob' }),
+  downloadDriveTracker: (driveId) => api.get(`/excels/drive/${driveId}/tracker`, { responseType: 'blob' }),
+  downloadSampleTemplate: (type) => api.get(`/excels/sample-template/${type}`, { responseType: 'blob' }),
+};
+
+// Placement & Internship Offer Letter Collection endpoints
+export const offerLetterAPI = {
+  getForm: () => api.get('/placement/offer-letter/form'),
+  updateForm: (data) => api.put('/placement/offer-letter/form', data),
+  getSubmissions: (params) => api.get('/placement/offer-letter/submissions', { params }),
+  verifySubmission: (id, data) => api.put(`/placement/offer-letter/submissions/${id}/verify`, data),
 };
 
 // Student Portal endpoints
@@ -165,6 +192,9 @@ export const studentAPI = {
   optOutDrive: (id) => api.post(`/student/drives/${id}/opt-out`),
   getUnwillingnessForm: () => api.get('/student/unwillingness'),
   submitUnwillingnessForm: (data) => api.post('/student/unwillingness', data),
+  getOfferLetterForm: () => api.get('/student/offer-letter'),
+  submitOfferLetter: (data) => api.post('/student/offer-letter', data),
+  updateOfferLetterConversion: (submissionId, data) => api.put(`/student/offer-letter/${submissionId}/conversion`, data),
   getMessages: (params) => api.get('/student/communication/messages', { params }),
   postMessage: (data) => api.post('/student/communication/messages', data),
   replyMessage: (id, data) => api.post(`/student/communication/messages/${id}/reply`, data),

@@ -132,11 +132,19 @@ export default function CommunicationHub({ user }) {
   const [recipientsList, setRecipientsList] = useState([]);
   const [recipientSearchText, setRecipientSearchText] = useState('');
   const [loadingRecipients, setLoadingRecipients] = useState(false);
+  const [selectedRecipientObj, setSelectedRecipientObj] = useState(null);
+  const [recipientDropdownOpen, setRecipientDropdownOpen] = useState(false);
 
   // Thread Reply State
   const [expandedThreadId, setExpandedThreadId] = useState(null);
   const [replyText, setReplyText] = useState('');
   const [replying, setReplying] = useState(false);
+
+  // Edit Message State
+  const [editingMsgId, setEditingMsgId] = useState(null);
+  const [editSubject, setEditSubject] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Initial Sync of Drives into Announcement & Query Threads
   useEffect(() => {
@@ -296,6 +304,67 @@ export default function CommunicationHub({ user }) {
       Swal.fire('Error', err.response?.data?.message || 'Failed to send reply.', 'error');
     } finally {
       setReplying(false);
+    }
+  };
+
+  // Edit / Delete Message (Creator Only)
+  const handleStartEdit = (msg) => {
+    setEditingMsgId(msg._id || msg.id);
+    setEditSubject(msg.subject || '');
+    setEditContent(msg.content || '');
+  };
+
+  const handleSaveEdit = async (e) => {
+    e.preventDefault();
+    if (!editingMsgId || !editSubject.trim() || !editContent.trim()) return;
+    setSavingEdit(true);
+    try {
+      const res = await api.put(`/communication/messages/${editingMsgId}`, {
+        subject: editSubject.trim(),
+        content: editContent.trim(),
+      });
+      if (res.data.success) {
+        setEditingMsgId(null);
+        fetchMessages();
+        Swal.fire({
+          icon: 'success',
+          title: 'Message Updated',
+          timer: 1300,
+          showConfirmButton: false,
+        });
+      }
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.message || 'Failed to update message.', 'error');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleDeleteMessage = async (msg) => {
+    const targetId = msg._id || msg.id;
+    const confirm = await Swal.fire({
+      title: 'Delete Message?',
+      text: `Are you sure you want to delete "${msg.subject}"?`,
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonColor: '#dc2626',
+      confirmButtonText: 'Yes, Delete',
+    });
+    if (!confirm.isConfirmed) return;
+
+    try {
+      const res = await api.delete(`/communication/messages/${targetId}`);
+      if (res.data.success) {
+        fetchMessages();
+        Swal.fire({
+          icon: 'success',
+          title: 'Message Deleted',
+          timer: 1300,
+          showConfirmButton: false,
+        });
+      }
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.message || 'Failed to delete message.', 'error');
     }
   };
 
@@ -612,38 +681,118 @@ export default function CommunicationHub({ user }) {
                   </div>
                 )}
 
-                {/* Direct Message Recipient Picker */}
+                {/* Direct Message Recipient Autocomplete */}
                 {generalAudienceMode === 'direct' && (
                   <div className="pt-2 border-top">
-                    <label className="form-label small fw-semibold text-dark mb-1">
-                      Choose Recipient (Student, Mentor, Coordinator, Officer):
+                    <label className="form-label small fw-semibold text-dark mb-1 d-flex justify-content-between align-items-center">
+                      <span>Choose 1-on-1 Recipient (Student, Mentor, Coordinator, Officer):</span>
+                      {loadingRecipients && <span className="spinner-border spinner-border-sm text-primary"></span>}
                     </label>
-                    <div className="row g-2">
-                      <div className="col-md-5">
-                        <input
-                          type="text"
-                          className="form-control form-control-sm"
-                          placeholder="Search recipient name / email..."
-                          value={recipientSearchText}
-                          onChange={(e) => setRecipientSearchText(e.target.value)}
-                        />
+
+                    {selectedRecipientObj || (directRecipientUserId && recipientsList.find((u) => (u._id || u.id) === directRecipientUserId)) ? (
+                      (() => {
+                        const sel = selectedRecipientObj || recipientsList.find((u) => (u._id || u.id) === directRecipientUserId);
+                        return (
+                          <div className="p-2 border rounded-3 bg-primary-subtle d-flex align-items-center justify-content-between">
+                            <div className="d-flex align-items-center gap-2">
+                              <div className="rounded-circle bg-primary text-white d-flex align-items-center justify-content-center fw-bold" style={{ width: '36px', height: '36px', fontSize: '14px' }}>
+                                {(sel.name || 'U').charAt(0).toUpperCase()}
+                              </div>
+                              <div>
+                                <div className="fw-bold text-dark d-flex align-items-center gap-2">
+                                  <span>{sel.name}</span>
+                                  {sel.rollNumber && (
+                                    <span className="badge bg-dark font-monospace text-white" style={{ fontSize: '0.7rem' }}>
+                                      {sel.rollNumber}
+                                    </span>
+                                  )}
+                                  <span className="badge bg-light text-primary border" style={{ fontSize: '0.7rem' }}>
+                                    {(sel.role || '').replace('_', ' ')} • {sel.department || 'General'}
+                                  </span>
+                                </div>
+                                <small className="text-muted">{sel.email}</small>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-outline-danger py-1 px-2 border-0"
+                              onClick={() => {
+                                setDirectRecipientUserId('');
+                                setSelectedRecipientObj(null);
+                                setRecipientDropdownOpen(true);
+                              }}
+                              title="Change recipient"
+                            >
+                              <i className="bi bi-x-circle-fill fs-5"></i>
+                            </button>
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <div className="position-relative">
+                        <div className="input-group input-group-sm">
+                          <span className="input-group-text bg-white"><i className="bi bi-search text-muted"></i></span>
+                          <input
+                            type="text"
+                            className="form-control"
+                            placeholder="Type Name, Roll Number, or Email to search..."
+                            value={recipientSearchText}
+                            onChange={(e) => {
+                              setRecipientSearchText(e.target.value);
+                              setRecipientDropdownOpen(true);
+                            }}
+                            onFocus={() => setRecipientDropdownOpen(true)}
+                          />
+                        </div>
+
+                        {recipientDropdownOpen && (
+                          <div
+                            className="position-absolute start-0 end-0 bg-white shadow-lg border rounded-3 mt-1 overflow-auto"
+                            style={{ maxHeight: '220px', zIndex: 1050 }}
+                          >
+                            {recipientsList.length === 0 ? (
+                              <div className="p-3 text-center text-muted small">
+                                {loadingRecipients ? 'Searching matching users...' : 'No matching recipients found. Try typing a name or roll number.'}
+                              </div>
+                            ) : (
+                              recipientsList.map((u) => (
+                                <div
+                                  key={u._id || u.id}
+                                  className="p-2 border-bottom d-flex align-items-center justify-content-between hover-bg-light"
+                                  style={{ cursor: 'pointer' }}
+                                  onClick={() => {
+                                    setDirectRecipientUserId(u._id || u.id);
+                                    setSelectedRecipientObj(u);
+                                    setRecipientDropdownOpen(false);
+                                  }}
+                                >
+                                  <div className="d-flex align-items-center gap-2">
+                                    <div className="rounded-circle bg-secondary-subtle text-dark d-flex align-items-center justify-content-center fw-bold" style={{ width: '32px', height: '32px', fontSize: '13px' }}>
+                                      {(u.name || 'U').charAt(0).toUpperCase()}
+                                    </div>
+                                    <div>
+                                      <div className="fw-semibold text-dark small d-flex align-items-center gap-1">
+                                        <span>{u.name}</span>
+                                        {u.rollNumber && (
+                                          <span className="badge bg-light text-dark font-monospace border" style={{ fontSize: '0.68rem' }}>
+                                            {u.rollNumber}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-muted" style={{ fontSize: '11px' }}>{u.email}</div>
+                                    </div>
+                                  </div>
+                                  <span className="badge bg-light text-secondary border small">
+                                    {(u.role || '').replace('_', ' ')} • {u.department || 'General'}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <div className="col-md-7">
-                        <select
-                          className="form-select form-select-sm"
-                          value={directRecipientUserId}
-                          onChange={(e) => setDirectRecipientUserId(e.target.value)}
-                          required={generalAudienceMode === 'direct'}
-                        >
-                          <option value="">-- Select Person to Message --</option>
-                          {recipientsList.map((u) => (
-                            <option key={u._id} value={u._id}>
-                              {u.name} ({u.role.replace('_', ' ')} • {u.department || 'General'}) - {u.email}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
+                    )}
+
                     <small className="text-muted d-block mt-1">
                       <i className="bi bi-shield-lock-fill text-warning me-1"></i>
                       Only you and the selected recipient will be able to view and exchange messages in this thread.
@@ -735,6 +884,10 @@ export default function CommunicationHub({ user }) {
               const isUrgent = msg.priority === 'Urgent';
               const isImportant = msg.priority === 'Important';
               const canReplyThisThread = activeChannel.canReply(userRole);
+              const myUserId = String(currentUser._id || currentUser.id || '');
+              const creatorId = String(msg.sender?.userId || msg.senderId || '');
+              const isCreator = Boolean(myUserId && creatorId && myUserId === creatorId);
+              const isEditingThis = editingMsgId === (msg._id || msg.id);
 
               return (
                 <div
@@ -764,11 +917,12 @@ export default function CommunicationHub({ user }) {
                         </div>
                         <div className="text-muted" style={{ fontSize: '0.72rem' }}>
                           <span>{msg.department}</span> • <span>{new Date(msg.createdAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</span>
+                          {msg.editedAt && <span className="ms-1 fst-italic text-secondary">(edited)</span>}
                         </div>
                       </div>
                     </div>
 
-                    <div className="d-flex align-items-center gap-1">
+                    <div className="d-flex align-items-center gap-1 flex-wrap justify-content-end">
                       {/* Audience Badge Indicators */}
                       {msg.isDirectMessage && (
                         <span className="badge bg-dark text-white" style={{ fontSize: '0.7rem' }}>
@@ -792,11 +946,64 @@ export default function CommunicationHub({ user }) {
                       )}
                       {isUrgent && <span className="badge bg-danger">Urgent</span>}
                       {isImportant && <span className="badge bg-warning text-dark">Important</span>}
+                      {isCreator && (
+                        <div className="btn-group btn-group-sm ms-1">
+                          <button
+                            type="button"
+                            className="btn btn-outline-secondary py-0 px-1"
+                            title="Edit message"
+                            onClick={() => handleStartEdit(msg)}
+                          >
+                            <i className="bi bi-pencil"></i>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-outline-danger py-0 px-1"
+                            title="Delete message"
+                            onClick={() => handleDeleteMessage(msg)}
+                          >
+                            <i className="bi bi-trash"></i>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <h6 className="fw-bold text-dark mb-1">{msg.subject}</h6>
-                  <p className="text-secondary small mb-3" style={{ whiteSpace: 'pre-line' }}>{msg.content}</p>
+                  {isEditingThis ? (
+                    <form onSubmit={handleSaveEdit} className="bg-light p-3 rounded border mb-3">
+                      <div className="mb-2">
+                        <input
+                          type="text"
+                          className="form-control form-control-sm fw-bold"
+                          value={editSubject}
+                          onChange={(e) => setEditSubject(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="mb-2">
+                        <textarea
+                          className="form-control form-control-sm"
+                          rows="3"
+                          value={editContent}
+                          onChange={(e) => setEditContent(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="d-flex justify-content-end gap-2">
+                        <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setEditingMsgId(null)}>
+                          Cancel
+                        </button>
+                        <button type="submit" className="btn btn-sm btn-primary" disabled={savingEdit}>
+                          {savingEdit ? 'Saving...' : 'Save Changes'}
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <h6 className="fw-bold text-dark mb-1">{msg.subject}</h6>
+                      <p className="text-secondary small mb-3" style={{ whiteSpace: 'pre-line' }}>{msg.content}</p>
+                    </>
+                  )}
 
                   {/* Thread Action Footer */}
                   <div className="d-flex justify-content-between align-items-center pt-2 border-top">
