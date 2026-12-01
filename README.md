@@ -1,104 +1,96 @@
 # Student Academic Personal and Career Profiling System
 
-A full-stack unified hybrid platform combining student academic, personal, arrear history, and career profiling with multi-role placement tracking and analytics.
+A full-stack unified institutional platform combining student academic, personal, arrear history, and career profiling with multi-role placement tracking, progressive drive evaluation, communication channels, and dynamic Excel reporting.
+
+---
+
+## 🛠️ Tech Stack
+
+- **Frontend:** React, Vite, Bootstrap 5, Axios, SweetAlert2 (`client/`)
+- **Backend:** Node.js, Express (`server/`)
+- **Database & ORM:** PostgreSQL (Supabase) via Prisma (`server/prisma/schema.prisma`)
+- **Authentication:** JWT + Clerk (`@clerk/express`, `@clerk/clerk-react`)
+- **Reporting:** XLSX / ExcelJS dynamic institutional & drive-level Excel exports
 
 ---
 
 ## 🌟 Built Modules & Roles
 
 ### 1. Common Authentication & Password Policy
-- **Common Login:** Asks only `email` and `password` with a **Forgot Password** option.
-  - Non-existent email: alerts **"User did not exist"** and clears all inputs.
-  - Incorrect password: alerts **"Incorrect password"** and clears only password.
-  - Role-based automatic redirection into respective dashboards based on DB record.
-- **Single-Use 24-Hour Temporary Passwords:**
-  - Every temporary password generated (for invitations or password resets) is valid for **a single use only** and automatically expires in **24 hours**.
-  - Users are prompted to set their permanent password on first login or after reset.
-
----
+- **Unified Login:** Email & password authentication with **Forgot Password** and single-use **24-hour temporary passwords** for invited or reset users.
+- **Role-Based Access Control:** Automatic redirection and API authorization for `admin`, `department_coordinator`, `mentor`, `placement_officer`, and `student`.
 
 ### 2. Administrator Role
-- **CRUD Placement Officers & Department Coordinators:**
-  - Name, Role, Email, and Department.
-  - Automatic dispatch of 24-hr single-use temporary password emails.
-  - Bulk onboarding via Excel (`.xlsx`/`.xls`/`.csv`) with sample template download.
-  - Toggle Active/Inactive status & 1-click re-invitation.
-- **System Activity & Error Diagnostics Window:**
-  - Comprehensive auditing: user actions, authentication events, and errors.
-  - Inspect root causes with stack trace, HTTP codes, client IP, and user-agent.
-  - Multi-filtering by date range, error status, log level, and module.
-- **Account Deletion Approvals:**
-  - Reviews and approves/rejects account deletion requests submitted by Department Coordinators.
-
----
+- **User & Staff Management:** Create/update/toggle status for Placement Officers, Department Coordinators, Mentors, and Students; bulk Excel onboarding with downloadable templates.
+- **Dynamic Fields & Template Customizer:** View, create, edit, activate/deactivate, and delete custom fields across `student_profile`, `semester_academics`, `excel_export`, `placement_requirement`, and `general`.
+- **System Activity & Error Logs:** Audit authentication, system events, and error diagnostics with date, level, and module filters.
+- **Account Deletion & Support Tickets:** Review deletion requests and manage institutional support tickets.
 
 ### 3. Department Coordinator Role
-Each coordinator manages students and staff strictly within their department across **4 core operational pages**:
+- **Departmental Intelligence & Analytics:** Fast filtering across CGPA, Placement Status, Career Goal, Domain Interest, Section, Category, Mentor, and Arrear Status Type (`Standing`, `Cleared`, `History`, `None`).
+- **Students & Mentors Directory:** Full student profile inspection modal, single/bulk mentor assignment, and privacy-safe Excel exports.
+- **Department-Specific Drives:** Post and manage department-scoped drives (`isDepartmentSpecific: true`) with multi-role configuration and thread cleanup on deletion.
+- **Communication Hub:** Broadcast notices to department students/mentors or sections with creator edit/delete support.
 
-#### Page A: Department Analytics Dashboard
-- Comprehensive KPI cards: Total Students, Placement Rate %, Average CGPA (Highest / Lowest), Standing Arrear counts, Hosteller vs Day Scholar counts, Mentorship coverage %.
-- Visual analytics breakdown:
-  - Placed vs Unplaced & On-Campus vs Off-Campus mode.
-  - Arrear Hotspots (Students with active standing arrears vs zero arrears).
-  - Career Goal Segmentation (Placement, Higher Studies - India vs Abroad, Entrepreneurship, Undecided).
-  - Top Technical Domain Interests.
+### 4. Faculty Mentor Role
+- **Mentee Analytics & Monitoring:** Track assigned mentees' academic progression, arrears, career goals, and profile completeness.
+- **Mentorship Communication:** Dedicated mentorship channel and 1-on-1 direct messaging.
 
-#### Page B: Students & Mentors Management
-- **Students Directory & Multi-Filter Engine:**
-  - Multi-criteria filtering by CGPA range, Placement status (Placed/Not Placed, On-Campus/Off-Campus), Arrears (Standing Arrears vs Clean), Career Goals, Study Location (India vs Abroad), Domain Interest, Section, Category, and Assigned Mentor.
-  - **Clicking any student row/name redirects/opens their Full Profile Modal** (Personal, Parent details, Semester progression table, Arrear histories with attempt counts, Technical skills, Strengths, and Career Goals).
-  - **Export Safe Excel:** Downloads filtered student data into `.xlsx` while strictly omitting sensitive personal information (parents, income, emergency contact, passwords) under Privacy-by-Design.
-  - Add Single Student (with 24-hr single-use temporary password dispatch).
-  - Bulk Onboard Students via Excel (`.xlsx`/`.csv`) with downloadable template.
-- **Mentors Directory & CRUD:**
-  - Onboard department mentors (name, email, department).
-  - Displays active mentees count for each mentor.
-- **Student-to-Mentor Allocation Matrix:**
-  - Select students using checkboxes and assign them in bulk to a selected mentor.
-  - **Strict Policy:** Enforces that a student can be assigned only to **one mentor** at any time.
+### 5. Placement Officer Role
+- **Drive Management:** Create and edit college-wide/department placement drives with full eligibility rules, multi-role builders, custom form fields, and automatic communication thread sync/cleanup.
+- **Progressive Rounds Evaluator:** Round-by-round candidate tracking where Round *k* (> 1) automatically filters to candidates who cleared all prior rounds, with 1-click **Cleared / Failed / Absent** and bulk actions.
+- **Placement Volunteers:** Assign specific students per drive with restricted access to update round-level evaluations only.
+- **Placement Aspirants & Offer Verification:** Mark students as Placed directly from Aspirants (prompting student offer upload), verify submitted offer letters, and view post-internship conversion outcomes.
+- **Placement Unwillingness & Permit Placement:** Track non-placement undertakings and unlock/permit students to opt back into Campus Placements.
+- **Excels Center:** Dynamic drive-wise and institutional Excel exports.
 
-#### Page C: Communication & Messaging Hub
-- Compose circulars, general messages, inquiries, or announcements.
-- Broadcast to **All Students in Department**, **All Mentors in Department**, or **Selected Students (via checkboxes)**.
-- Set priority (`Normal`, `Important`, `Urgent`).
-- View conversation threads and reply directly to inquiries.
-
-#### Page D: Department-Specific Drives (Special Flag)
-- Post department-specific campus and off-campus drives.
-- **Privacy Rule Enforced:** Marked under a special flag (`isDepartmentSpecific: true`). These drives are **hidden from Placement Officers** and visible only to the coordinator, mentors, and students of this department.
-- Includes Company Name, Location, About Company, and dynamic **"+ Add Role"** button to configure multiple job roles (Job Role, Salary/CTC, Job Description, Required Docs, Eligibility Criteria, Deadlines).
-
-#### Account Deletion Approval Hierarchy:
-- **Requirement 6:** If a Coordinator needs to delete their account, they submit a formal request with a reason to the **Admin** for approval.
-- **Requirements 7 & 8:** Students and Mentors cannot delete their accounts directly; they submit a request with a reason to the **Department Coordinator**, who reviews and approves or rejects it.
+### 6. Student Role
+- **Profile & Completeness Tracking:** Multi-section academic, personal, technical, project, certification (including internship certifications), and PDF resume upload with live completeness percentage.
+- **Campus Drives & Opt-In:** Eligible drives view, role preference selection, and opt-in/opt-out tracking (hidden automatically when Career Goal is not `Placement`).
+- **Offer Letter & Post-Internship Conversion:** Submit FTE/Internship offer letters; for internships, track duration and automatically report conversion to Full-Time or post-internship status (`Certifications for Upskilling`, `Different Company Job`, `Career Break`, `Higher Studies`, `Government Exam Prep / Join`).
+- **Placement Unwillingness Form:** Available when Career Goal is set outside `Placement`.
+- **Volunteer Duty Tab:** Appears for students assigned as drive volunteers to update round clearances.
+- **Communication Hub & Support Desk:** Channel discussions, 1-on-1 DMs, creator edit/delete, and support tickets.
 
 ---
 
-## 🔑 Demo Login Credentials (Ready to Test)
+## ⚙️ Environment Setup
 
-| Role | Email | Password |
-| :--- | :--- | :--- |
-| **System Administrator** | `admin@college.edu` | `AdminPassword123!` |
-| **CSE Department Coordinator** | `coordinator.cse@college.edu` | `CoordPassword123!` |
-| **Faculty Mentor (CSE)** | `mentor.cse@college.edu` | `MentorPassword123!` |
-| **Student (CSE)** | `student.cse@college.edu` | `StudentPassword123!` |
+1. **Server environment (`server/.env`):** Copy `server/.env.example` to `server/.env` and configure `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, and Clerk/SMTP keys.
+2. **Client environment (`client/.env`):** Copy `client/.env.example` to `client/.env` and set `VITE_CLERK_PUBLISHABLE_KEY`.
 
 ---
 
 ## 🚀 Running the Application
+
 ```bash
-# 1. Start Server
-cd server
+# 1. Install dependencies
+cd server && npm install
+cd ../client && npm install
+
+# 2. Sync Prisma schema & generate client
+cd ../server
+npx prisma generate
+npx prisma db push
+
+# 3. Start Server (port 5000)
 npm run dev
 
-# 2. Start Client (in a separate terminal)
-cd client
+# 4. Start Client (port 5173, in a separate terminal)
+cd ../client
 npm run dev
 ```
+
 Open **`http://localhost:5173`** in your browser.
 
-Role	Email	Password
-System Administrator	admin@college.edu	AdminPassword123!
-CSE Department Coordinator	coordinator.cse@college.edu	CoordPassword123!
-Faculty Mentor (CSE)	mentor.cse@college.edu	MentorPassword123!
-Student (CSE)	student.cse@college.edu	StudentPassword123!
+---
+
+## 🔑 Demo Login Credentials
+
+| Role | Email | Seed Password |
+| :--- | :--- | :--- |
+| **System Administrator** | `admin@college.edu` | `AdminPassword123!` |
+| **CSE Department Coordinator** | `coordinator.cse@college.edu` | `CoordPassword123!` |
+| **Placement Officer** | `placement@college.edu` | `PlacementPassword123!` |
+| **Faculty Mentor (CSE)** | `mentor.cse@college.edu` | `MentorPassword123!` |
+| **Student (CSE)** | `student.cse@college.edu` | `StudentPassword123!` |
