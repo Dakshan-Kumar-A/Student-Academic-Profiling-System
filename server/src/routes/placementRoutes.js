@@ -6,12 +6,15 @@ const StudentProfile = require('../models/StudentProfile');
 const DepartmentDrive = require('../models/DepartmentDrive');
 const PlacementPolicy = require('../models/PlacementPolicy');
 const PlacementUnwillingness = require('../models/PlacementUnwillingness');
+const PlacementOfferLetterForm = require('../models/PlacementOfferLetterForm');
 const CommunicationMessage = require('../models/CommunicationMessage');
 const Notification = require('../models/Notification');
 const { protect, authorize } = require('../middleware/auth');
-const { createNotification } = require('../services/notificationService');
+const { createNotification, createBulkNotifications } = require('../services/notificationService');
+const prisma = require('../prisma');
 const { sendPlacementRoundEmail } = require('../utils/mailer');
 const { logSystemEvent } = require('../utils/logger');
+const { buildDepartmentFilter, getDepartmentAliases } = require('../utils/departments');
 
 // Placement Officer and Admin access (with specific read-only allowances for Coordinators)
 router.use(protect);
@@ -166,7 +169,8 @@ router.get('/analytics', authorize('placement_officer', 'admin'), async (req, re
     }
 
     if (department && department !== 'all') {
-      filter.department = department;
+      const deptClause = buildDepartmentFilter(department);
+      if (deptClause && deptClause.department) filter.department = deptClause.department;
     }
 
     if (isPlaced !== 'all') {
@@ -204,10 +208,14 @@ router.get('/analytics', authorize('placement_officer', 'admin'), async (req, re
       ];
     }
 
-    // Always sort by rollNumber ascending
-    const students = await StudentProfile.find(filter)
-      .sort({ rollNumber: 1 })
-      .lean();
+    // Always sort by rollNumber ascending & count drives in parallel
+    const [students, totalDrives, activeDrives] = await Promise.all([
+      StudentProfile.find(filter)
+        .sort({ rollNumber: 1 })
+        .lean(),
+      DepartmentDrive.countDocuments({ driveScope: 'college_wide' }),
+      DepartmentDrive.countDocuments({ driveScope: 'college_wide', status: 'Active' }),
+    ]);
 
     const totalAspirants = students.length;
     const placedStudents = students.filter((s) => s.placementStatus && s.placementStatus.isPlaced);
@@ -258,10 +266,6 @@ router.get('/analytics', authorize('placement_officer', 'admin'), async (req, re
       .sort((a, b) => b.count - a.count)
       .slice(0, 10);
 
-    // Active drives count
-    const totalDrives = await DepartmentDrive.countDocuments({ driveScope: 'college_wide' });
-    const activeDrives = await DepartmentDrive.countDocuments({ driveScope: 'college_wide', status: 'Active' });
-
     return res.status(200).json({
       success: true,
       metrics: {
@@ -294,7 +298,10 @@ router.get('/students', authorize('placement_officer', 'admin'), async (req, res
     const filter = { 'careerGoal.primaryGoal': 'Placement' };
 
     if (batch && batch !== 'all') filter.batch = batch;
-    if (department && department !== 'all') filter.department = department;
+    if (department && department !== 'all') {
+      const deptClause = buildDepartmentFilter(department);
+      if (deptClause && deptClause.department) filter.department = deptClause.department;
+    }
     if (isPlaced && isPlaced !== 'all') filter['placementStatus.isPlaced'] = isPlaced === 'true';
 
     if (cgpaBracket && cgpaBracket !== 'all') {
@@ -384,6 +391,135 @@ router.put('/students/:id/remarks', async (req, res) => {
   }
 });
 
+// @route   POST /api/placement/students/:id/mark-placed
+// @desc    Mark a placement aspirant as Placed & notify/prompt student to submit offer letter
+router.post('/students/:id/mark-placed', authorize('placement_officer', 'admin'), async (req, res) => {
+  try {
+    const {
+      companyName,
+      jobRole = 'Software Engineer',
+      packageCTC = '7 LPA',
+      placementType = 'On-Campus',
+      offerType = 'Job Offer',
+    } = req.body;
+
+    if (!companyName || !companyName.trim()) {
+      return res.status(400).json({ success: false, message: 'Company name is required.' });
+    }
+
+    const profile = await StudentProfile.findOne({
+      $or: [{ _id: req.params.id }, { userId: req.params.id }],
+    });
+
+    if (!profile) {
+      return res.status(404).json({ success: false, message: 'Student profile not found.' });
+    }
+
+    const ctcMatch = String(packageCTC).match(/[0-9]+(\.[0-9]+)?/);
+    const ctcNum = ctcMatch ? parseFloat(ctcMatch[0]) : 0;
+
+    profile.placedCompany = companyName.trim();
+    profile.placedPackageLPA = ctcNum;
+    profile.placedRole = jobRole.trim();
+    profile.placementMode = placementType;
+    profile.placementStatus = {
+      isPlaced: true,
+      placementType,
+      offerType,
+      companyName: companyName.trim(),
+      packageCTC: ctcNum,
+      jobRole: jobRole.trim(),
+      awaitingOfferLetter: true,
+      markedAt: new Date(),
+    };
+
+    if (!Array.isArray(profile.placementOffers)) {
+      profile.placementOffers = [];
+    }
+    const existingIdx = profile.placementOffers.findIndex(
+      (o) => (o.companyName || '').toLowerCase() === companyName.trim().toLowerCase()
+    );
+    const offerEntry = {
+      companyName: companyName.trim(),
+      jobRole: jobRole.trim(),
+      packageCTC: ctcNum,
+      placementType,
+      offerType,
+      dateOfOffer: new Date(),
+    };
+    if (existingIdx > -1) {
+      profile.placementOffers[existingIdx] = offerEntry;
+    } else {
+      profile.placementOffers.push(offerEntry);
+    }
+
+    await profile.save();
+
+    if (profile.userId) {
+      await createNotification({
+        recipientId: profile.userId,
+        type: 'announcement',
+        title: `Action Required: Submit Offer Letter for ${companyName.trim()}`,
+        message: `Congratulations! The Placement Cell has marked you as Placed at ${companyName.trim()} (${jobRole.trim()} - ${packageCTC}). Please submit your official offer letter in the "Offer Letter Submission" tab.`,
+        link: '/student?tab=offer_letters',
+      });
+    }
+
+    await logSystemEvent({
+      level: 'info',
+      module: 'placement',
+      action: 'STUDENT_MARKED_PLACED',
+      message: `${req.user.name} marked ${profile.name} (${profile.rollNumber}) as Placed at ${companyName.trim()} (${jobRole.trim()})`,
+      req,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `${profile.name} marked as Placed at ${companyName.trim()} and automatically prompted to submit their offer letter.`,
+      student: profile,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/placement/volunteers/candidates
+// @desc    Search students who can be assigned as Placement Volunteers for a drive
+router.get('/volunteers/candidates', authorize('placement_officer', 'admin'), async (req, res) => {
+  try {
+    const search = (req.query.search || '').trim().toLowerCase();
+    const students = await prisma.studentProfile.findMany({
+      select: {
+        id: true,
+        userId: true,
+        name: true,
+        rollNumber: true,
+        email: true,
+        department: true,
+        section: true,
+      },
+      orderBy: { rollNumber: 'asc' },
+    });
+
+    const filtered = search
+      ? students.filter(
+          (s) =>
+            (s.name || '').toLowerCase().includes(search) ||
+            (s.rollNumber || '').toLowerCase().includes(search) ||
+            (s.email || '').toLowerCase().includes(search) ||
+            (s.department || '').toLowerCase().includes(search)
+        )
+      : students;
+
+    return res.status(200).json({
+      success: true,
+      candidates: filtered.slice(0, 60),
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // ==========================================
 // 3. PLACEMENT DRIVES (CRUD + ROUNDS + EVALUATION)
 // ==========================================
@@ -432,8 +568,11 @@ router.post('/drives', authorize('placement_officer', 'admin'), async (req, res)
       roles,
       maxRoleChoicesAllowed,
       optInDeadline,
+      driveDate,
+      applicationDeadline,
       customFormFields,
       rounds,
+      volunteers,
     } = req.body;
 
     if (!companyName || !jobLocation || !optInDeadline) {
@@ -476,6 +615,8 @@ router.post('/drives', authorize('placement_officer', 'admin'), async (req, res)
       ],
       maxRoleChoicesAllowed: Number(maxRoleChoicesAllowed) || 1,
       optInDeadline: new Date(optInDeadline),
+      driveDate: driveDate ? new Date(driveDate) : null,
+      applicationDeadline: applicationDeadline ? new Date(applicationDeadline) : null,
       customFormFields: Array.isArray(customFormFields) ? customFormFields : [],
       rounds: Array.isArray(rounds) && rounds.length > 0 ? rounds : [
         { roundNumber: 1, roundName: 'Aptitude Assessment' },
@@ -483,74 +624,71 @@ router.post('/drives', authorize('placement_officer', 'admin'), async (req, res)
         { roundNumber: 3, roundName: 'Technical Interview' },
         { roundNumber: 4, roundName: 'HR Interview' },
       ],
+      volunteers: Array.isArray(volunteers) ? volunteers : [],
       createdBy: req.user._id,
       status: 'Active',
     });
 
     await drive.save();
 
-    // AUTO-CREATE Placement Announcements Thread: Further drive details continued on this thread
-    const announcementThread = new CommunicationMessage({
-      sender: {
-        userId: req.user._id,
-        name: req.user.name,
-        email: req.user.email,
-        role: req.user.role,
-      },
-      department: 'Placement Cell',
-      channel: 'placement_announcements',
-      driveId: drive._id,
-      isReadOnly: true, // Read-only for students; placement officers can post and reply updates
-      messageType: 'announcement',
-      subject: `[Drive Announcement] ${drive.companyName} - Campus Recruitment Details & Schedules`,
-      content: `Official announcement thread for ${drive.companyName}.\nOffer Type: ${drive.offerType} (${drive.offerType === 'Internship' ? drive.internshipDurationMonths + ' Months' : ''})\nLocation: ${drive.jobLocation}\nEligible Departments: ${departmentsList.join(', ')}\nOpt-in Deadline: ${new Date(drive.optInDeadline).toLocaleString()}.\nFurther updates, round dates, and shortlisted student lists will be published on this thread.`,
-      priority: 'Important',
-      targetGroup: 'all',
-    });
-    await announcementThread.save();
+    // AUTO-CREATE Placement Announcements & Queries Threads in parallel
+    const senderObj = {
+      userId: req.user._id,
+      name: req.user.name,
+      email: req.user.email,
+      role: req.user.role,
+    };
 
-    // AUTO-CREATE Placement Queries Thread: Students ask doubts, placement officers reply
-    const queryThread = new CommunicationMessage({
-      sender: {
-        userId: req.user._id,
-        name: req.user.name,
-        email: req.user.email,
-        role: req.user.role,
-      },
-      department: 'Placement Cell',
-      channel: 'placement_queries',
-      driveId: drive._id,
-      isReadOnly: false, // Open for student doubts & placement officer answers
-      messageType: 'enquiry',
-      subject: `[Queries] ${drive.companyName} - Student Doubts & Clarifications`,
-      content: `Official doubt resolution thread for ${drive.companyName}. Students can ask any questions regarding eligibility, role, CTC, test timings, or interview process here. Placement officers will answer.`,
-      priority: 'Normal',
-      targetGroup: 'all',
-    });
-    await queryThread.save();
+    await Promise.all([
+      CommunicationMessage.create({
+        sender: senderObj,
+        department: 'Placement Cell',
+        channel: 'placement_announcements',
+        driveId: drive._id,
+        isReadOnly: true,
+        messageType: 'announcement',
+        subject: `[Drive Announcement] ${drive.companyName} - Campus Recruitment Details & Schedules`,
+        content: `Official announcement thread for ${drive.companyName}.\nOffer Type: ${drive.offerType} (${drive.offerType.includes('Intern') ? drive.internshipDurationMonths + ' Months' : ''})\nLocation: ${drive.jobLocation}\nEligible Departments: ${departmentsList.join(', ')}\nOpt-in Deadline: ${new Date(drive.optInDeadline).toLocaleString()}.\nFurther updates, round dates, and shortlisted student lists will be published on this thread.`,
+        priority: 'Important',
+        targetGroup: 'all',
+      }),
+      CommunicationMessage.create({
+        sender: senderObj,
+        department: 'Placement Cell',
+        channel: 'placement_queries',
+        driveId: drive._id,
+        isReadOnly: false,
+        messageType: 'enquiry',
+        subject: `[Queries] ${drive.companyName} - Student Doubts & Clarifications`,
+        content: `Official doubt resolution thread for ${drive.companyName}. Students can ask any questions regarding eligibility, role, CTC, test timings, or interview process here. Placement officers will answer.`,
+        priority: 'Normal',
+        targetGroup: 'all',
+      }),
+    ]);
 
-    // Notify all placement-opted eligible students across the eligible departments
-    const policy = await PlacementPolicy.findOne({ batch: '2023-2027' });
-    const eligibleStudents = await StudentProfile.find({
-      'careerGoal.primaryGoal': 'Placement',
-      department: { $in: departmentsList },
-      currentCGPA: { $gte: drive.minCGPA || 0 },
-      ...(drive.standingArrearsAllowed ? {} : { standingArrearsCount: 0 }),
-    }).select('userId name placementStatus');
+    // Notify all placement-opted eligible students via single bulk insert
+    const [policy, eligibleStudents] = await Promise.all([
+      PlacementPolicy.findOne({ batch: '2023-2027' }),
+      StudentProfile.find({
+        'careerGoal.primaryGoal': 'Placement',
+        department: { $in: departmentsList },
+        currentCGPA: { $gte: drive.minCGPA || 0 },
+        ...(drive.standingArrearsAllowed ? {} : { standingArrearsCount: 0 }),
+      }).select('userId name placementStatus'),
+    ]);
 
-    for (const st of eligibleStudents) {
-      const eligibility = checkPostPlacementEligibility(st, drive, policy);
-      if (eligibility.eligible) {
-        await createNotification({
-          recipientId: st.userId,
-          senderUser: req.user,
-          type: 'announcement',
-          title: `New Placement Drive: ${drive.companyName}`,
-          message: `${drive.companyName} is hiring for ${drive.offerType}. Opt-in before ${new Date(drive.optInDeadline).toLocaleDateString()}.`,
-          relatedId: drive._id,
-          link: '/placement',
-        });
-      }
+    const recipientIds = eligibleStudents
+      .filter((st) => checkPostPlacementEligibility(st, drive, policy).eligible && st.userId)
+      .map((st) => st.userId);
+
+    if (recipientIds.length > 0) {
+      await createBulkNotifications({
+        recipientIds,
+        type: 'announcement',
+        title: `New Placement Drive: ${drive.companyName}`,
+        message: `${drive.companyName} is hiring for ${drive.offerType}. Opt-in before ${new Date(drive.optInDeadline).toLocaleDateString()}.`,
+        link: '/placement',
+      });
     }
 
     await logSystemEvent({
@@ -572,7 +710,7 @@ router.post('/drives', authorize('placement_officer', 'admin'), async (req, res)
 });
 
 // @route   PUT /api/placement/drives/:id
-// @desc    Update drive details
+// @desc    Update drive details (syncing all creation fields + volunteers)
 router.put('/drives/:id', authorize('placement_officer', 'admin'), async (req, res) => {
   try {
     const drive = await DepartmentDrive.findById(req.params.id);
@@ -580,8 +718,21 @@ router.put('/drives/:id', authorize('placement_officer', 'admin'), async (req, r
       return res.status(404).json({ success: false, message: 'Drive not found.' });
     }
 
-    const updates = req.body;
+    const updates = { ...req.body };
+    delete updates._id;
+    delete updates.id;
+
     Object.assign(drive, updates);
+    if (Array.isArray(updates.eligibleDepartments)) {
+      drive.departmentsEligible = updates.eligibleDepartments;
+    }
+    if (Array.isArray(updates.roles)) {
+      drive.jobRoles = updates.roles;
+    }
+    if (Array.isArray(updates.customFormFields)) {
+      drive.customFields = updates.customFormFields;
+    }
+
     await drive.save();
 
     return res.status(200).json({
@@ -594,8 +745,46 @@ router.put('/drives/:id', authorize('placement_officer', 'admin'), async (req, r
   }
 });
 
+// @route   PUT /api/placement/drives/:id/volunteers
+// @desc    Add or update student placement volunteers for a drive
+router.put('/drives/:id/volunteers', authorize('placement_officer', 'admin'), async (req, res) => {
+  try {
+    const { volunteers } = req.body;
+    if (!Array.isArray(volunteers)) {
+      return res.status(400).json({ success: false, message: 'volunteers array is required.' });
+    }
+
+    const drive = await DepartmentDrive.findById(req.params.id);
+    if (!drive) {
+      return res.status(404).json({ success: false, message: 'Drive not found.' });
+    }
+
+    drive.volunteers = volunteers;
+    await drive.save();
+
+    const volunteerUserIds = volunteers.map((v) => v.userId || v.studentId).filter(Boolean);
+    if (volunteerUserIds.length > 0) {
+      await createBulkNotifications({
+        recipientIds: volunteerUserIds,
+        type: 'announcement',
+        title: `Placement Volunteer Assigned: ${drive.companyName}`,
+        message: `You have been assigned as a Placement Volunteer for ${drive.companyName}. You can now manage and track round-level outcomes for this drive from your dashboard.`,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Volunteers updated for ${drive.companyName} (${volunteers.length} student(s)).`,
+      volunteers: drive.volunteers,
+      drive,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // @route   DELETE /api/placement/drives/:id
-// @desc    Delete drive (direct CRUD, no deletion request)
+// @desc    Delete drive & clean up related communication threads
 router.delete('/drives/:id', authorize('placement_officer', 'admin'), async (req, res) => {
   try {
     const drive = await DepartmentDrive.findById(req.params.id);
@@ -603,27 +792,49 @@ router.delete('/drives/:id', authorize('placement_officer', 'admin'), async (req
       return res.status(404).json({ success: false, message: 'Drive not found.' });
     }
 
-    await DepartmentDrive.findByIdAndDelete(req.params.id);
+    await Promise.all([
+      DepartmentDrive.findByIdAndDelete(req.params.id),
+      prisma.communicationMessage.deleteMany({
+        where: { driveId: String(req.params.id) },
+      }),
+    ]);
 
     await logSystemEvent({
       level: 'warn',
       module: 'placement',
       action: 'DRIVE_DELETED',
-      message: `Drive '${drive.companyName}' deleted by ${req.user.name}`,
+      message: `Drive '${drive.companyName}' and its communication threads were deleted by ${req.user.name}`,
       req,
     });
 
     return res.status(200).json({
       success: true,
-      message: `Drive ${drive.companyName} deleted successfully.`,
+      message: `Drive ${drive.companyName} and all related communication threads deleted successfully.`,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
 });
 
+// Helper: Check if logged-in user can evaluate rounds (Officer, Coordinator, Admin, or assigned Student Volunteer)
+const isAuthorizedEvaluator = (user, drive) => {
+  if (['placement_officer', 'placement_coordinator', 'department_coordinator', 'admin'].includes(user.role)) {
+    return true;
+  }
+  if (user.role === 'student' && Array.isArray(drive.volunteers)) {
+    const userIdStr = String(user._id || user.id || '');
+    const userRoll = (user.rollNumber || '').trim().toUpperCase();
+    return drive.volunteers.some((v) =>
+      (v.userId && String(v.userId) === userIdStr) ||
+      (v.studentId && String(v.studentId) === userIdStr) ||
+      (userRoll && v.rollNumber && v.rollNumber.trim().toUpperCase() === userRoll)
+    );
+  }
+  return false;
+};
+
 // @route   GET /api/placement/drives/:id/evaluations
-// @desc    Get student round evaluations for a drive
+// @desc    Get student round evaluations for a drive (Accessible to officers & drive volunteers)
 router.get('/drives/:id/evaluations', async (req, res) => {
   try {
     const drive = await DepartmentDrive.findById(req.params.id);
@@ -631,12 +842,28 @@ router.get('/drives/:id/evaluations', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Drive not found.' });
     }
 
+    if (!isAuthorizedEvaluator(req.user, drive)) {
+      return res.status(403).json({ success: false, message: 'You are not authorized to view round evaluations for this drive.' });
+    }
+
+    if (!Array.isArray(drive.roundEvaluations)) {
+      drive.roundEvaluations = [];
+    }
+
     // If evaluations don't exist yet for opted-in students, initialize them
-    const optedInStudents = drive.optIns.filter((o) => o.status === 'Opted-In');
+    const optInsList = drive.optIns || drive.optInStudents || [];
+    const optedInStudents = optInsList.filter((o) => o && o.status === 'Opted-In');
 
     let updated = false;
     for (const opt of optedInStudents) {
-      const exists = drive.roundEvaluations.some((e) => e.studentId.toString() === opt.studentId.toString());
+      const optIdStr = String(opt.studentId || opt._id || '');
+      const optRoll = (opt.rollNumber || '').trim().toUpperCase();
+      const exists = drive.roundEvaluations.some((e) => {
+        const eIdStr = String(e.studentId || e._id || '');
+        const eRoll = (e.rollNumber || '').trim().toUpperCase();
+        return (optIdStr && eIdStr === optIdStr) || (optRoll && eRoll === optRoll);
+      });
+
       if (!exists) {
         drive.roundEvaluations.push({
           studentId: opt.studentId,
@@ -646,7 +873,7 @@ router.get('/drives/:id/evaluations', async (req, res) => {
           rounds: (drive.rounds || []).map((r) => ({
             roundNumber: r.roundNumber,
             roundName: r.roundName,
-            status: 'Failed', // Default per specification: Failed until updated
+            status: 'Pending', // Initial clean state before round is evaluated
             remarks: '',
           })),
           finalStatus: 'Not Placed',
@@ -662,12 +889,12 @@ router.get('/drives/:id/evaluations', async (req, res) => {
       await drive.save();
     }
 
-    // Sort by rollNumber
     const evaluations = [...drive.roundEvaluations].sort((a, b) => (a.rollNumber || '').localeCompare(b.rollNumber || ''));
 
     return res.status(200).json({
       success: true,
-      rounds: drive.rounds,
+      rounds: drive.rounds || [],
+      volunteers: drive.volunteers || [],
       evaluations,
     });
   } catch (error) {
@@ -677,16 +904,32 @@ router.get('/drives/:id/evaluations', async (req, res) => {
 
 // @route   PUT /api/placement/drives/:id/evaluations
 // @desc    Update a student's round evaluation outcome (Passed / Failed / Absent / Placed)
-router.put('/drives/:id/evaluations', authorize('placement_officer', 'admin'), async (req, res) => {
+router.put('/drives/:id/evaluations', async (req, res) => {
   try {
-    const { studentId, roundNumber, status, remarks, isFinalRound, placedRole, placedCTC } = req.body;
+    const { studentId, roundNumber, status: rawStatus, remarks, isFinalRound, placedRole, placedCTC } = req.body;
+    const status = rawStatus === 'Cleared' ? 'Passed' : rawStatus;
 
     const drive = await DepartmentDrive.findById(req.params.id);
     if (!drive) {
       return res.status(404).json({ success: false, message: 'Drive not found.' });
     }
 
-    const evaluation = drive.roundEvaluations.find((e) => e.studentId.toString() === studentId.toString());
+    if (!isAuthorizedEvaluator(req.user, drive)) {
+      return res.status(403).json({ success: false, message: 'Only placement officers or assigned drive volunteers can update round results.' });
+    }
+
+    if (!Array.isArray(drive.roundEvaluations)) {
+      drive.roundEvaluations = [];
+    }
+
+    const targetStudentId = String(studentId || '');
+    const targetRoll = (req.body.rollNumber || '').trim().toUpperCase();
+    const evaluation = drive.roundEvaluations.find((e) => {
+      const eIdStr = String(e.studentId || e._id || '');
+      const eRoll = (e.rollNumber || '').trim().toUpperCase();
+      return (targetStudentId && eIdStr === targetStudentId) || (targetRoll && eRoll === targetRoll);
+    });
+
     if (!evaluation) {
       return res.status(404).json({ success: false, message: 'Evaluation record for student not found.' });
     }
@@ -701,14 +944,17 @@ router.put('/drives/:id/evaluations', authorize('placement_officer', 'admin'), a
     if (remarks) roundItem.remarks = remarks;
     roundItem.updatedAt = new Date();
 
-    const studentUser = await User.findById(studentId);
-    const studentProfile = await StudentProfile.findOne({ userId: studentId });
+    const [studentUser, studentProfile] = await Promise.all([
+      User.findById(evaluation.studentId || studentId),
+      StudentProfile.findOne({
+        $or: [
+          { userId: String(evaluation.studentId || studentId) },
+          ...(evaluation.rollNumber ? [{ rollNumber: evaluation.rollNumber }] : []),
+        ],
+      }),
+    ]);
 
     // CASCADING RULES:
-    // 1. If ABSENT:
-    //    - All subsequent rounds automatically marked Absent
-    //    - Increment absent count
-    //    - Send email/notification requiring proof submission within 24h
     if (status === 'Absent') {
       evaluation.absentCount = (evaluation.absentCount || 0) + 1;
       for (let i = roundIndex + 1; i < evaluation.rounds.length; i++) {
@@ -718,90 +964,73 @@ router.put('/drives/:id/evaluations', authorize('placement_officer', 'admin'), a
       evaluation.finalStatus = 'Not Placed';
 
       if (studentUser) {
-        await createNotification({
-          recipientId: studentId,
-          senderUser: req.user,
+        createNotification({
+          recipientId: studentUser._id || studentUser.id,
           type: 'announcement',
           title: `URGENT: Marked Absent in ${drive.companyName} (${roundItem.roundName})`,
-          message: `You were marked Absent. You must submit valid medical/academic proof via email to placement@college.edu within 24 hours.`,
-        });
+          message: `You were marked Absent. Submit valid proof via email to placement@college.edu within 24 hours.`,
+        }).catch(() => {});
 
-        try {
-          await sendPlacementRoundEmail({
-            toEmail: studentUser.email,
-            recipientName: studentUser.name,
-            companyName: drive.companyName,
-            roundName: roundItem.roundName,
-            status: 'Absent',
-            instructions: 'Submit your signed proof and reason via email to placement@college.edu immediately to avoid being barred from future drives.',
-          });
-        } catch (mailErr) {
-          console.warn('Mail dispatch failed:', mailErr.message);
-        }
+        sendPlacementRoundEmail({
+          toEmail: studentUser.email,
+          recipientName: studentUser.name,
+          companyName: drive.companyName,
+          roundName: roundItem.roundName,
+          status: 'Absent',
+          instructions: 'Submit your signed proof and reason via email to placement@college.edu immediately.',
+        }).catch(() => {});
       }
-    }
-
-    // 2. If FAILED:
-    //    - Subsequent rounds marked '-'
-    else if (status === 'Failed') {
+    } else if (status === 'Failed') {
       for (let i = roundIndex + 1; i < evaluation.rounds.length; i++) {
         evaluation.rounds[i].status = '-';
       }
       evaluation.finalStatus = 'Not Placed';
-    }
-
-    // 3. If PASSED:
-    //    - Notify student to proceed to next round
-    else if (status === 'Passed') {
+    } else if (status === 'Passed') {
       const nextRound = evaluation.rounds[roundIndex + 1];
-      if (nextRound && nextRound.status === '-') {
-        nextRound.status = 'Failed'; // Reset to default pending state
+      if (nextRound && (nextRound.status === '-' || nextRound.status === 'Failed')) {
+        nextRound.status = 'Pending';
       }
 
       if (studentUser) {
-        await createNotification({
-          recipientId: studentId,
-          senderUser: req.user,
+        createNotification({
+          recipientId: studentUser._id || studentUser.id,
           type: 'announcement',
           title: `Round Cleared! ${drive.companyName} (${roundItem.roundName})`,
           message: `Congratulations! You have cleared ${roundItem.roundName}.${nextRound ? ` Prepare for Round ${nextRound.roundNumber}: ${nextRound.roundName}.` : ''}`,
-        });
+        }).catch(() => {});
 
-        try {
-          await sendPlacementRoundEmail({
-            toEmail: studentUser.email,
-            recipientName: studentUser.name,
-            companyName: drive.companyName,
-            roundName: roundItem.roundName,
-            status: 'Passed',
-            instructions: nextRound ? `Next round is ${nextRound.roundName}. Please be prepared.` : 'Awaiting final offer announcement.',
-          });
-        } catch (mailErr) {
-          console.warn('Mail dispatch failed:', mailErr.message);
-        }
+        sendPlacementRoundEmail({
+          toEmail: studentUser.email,
+          recipientName: studentUser.name,
+          companyName: drive.companyName,
+          roundName: roundItem.roundName,
+          status: 'Passed',
+          instructions: nextRound ? `Next round is ${nextRound.roundName}. Please be prepared.` : 'Awaiting final offer announcement.',
+        }).catch(() => {});
       }
     }
 
-    // 4. Final Placement Marking
+    // Final Placement Marking
     if (isFinalRound || status === 'Placed' || req.body.finalStatus === 'Placed') {
       evaluation.finalStatus = 'Placed';
       evaluation.placedRole = placedRole || (drive.roles && drive.roles[0] ? drive.roles[0].roleName : 'Selected Role');
       evaluation.placedCTC = placedCTC || (drive.roles && drive.roles[0] ? drive.roles[0].ctc : 'CTC As Agreed');
 
-      // Update StudentProfile placementStatus and placementOffers for all 5 Excels
       if (studentProfile) {
-        const ctcNum = parseFloat((evaluation.placedCTC || '').match(/[0-9]+(\.[0-9]+)?/) ? RegExp.$1 : '0') || 0;
-        studentProfile.isPlaced = 'Yes';
+        const ctcMatch = String(evaluation.placedCTC || '').match(/[0-9]+(\.[0-9]+)?/);
+        const ctcNum = ctcMatch ? parseFloat(ctcMatch[0]) : 0;
         studentProfile.placedCompany = drive.companyName;
-        studentProfile.salaryPackage = ctcNum;
-        studentProfile.placementType = 'On-Campus';
-        studentProfile.jobRole = evaluation.placedRole;
+        studentProfile.placedPackageLPA = ctcNum;
+        studentProfile.placedRole = evaluation.placedRole;
+        studentProfile.placementMode = 'On-Campus';
         studentProfile.placementStatus = {
           isPlaced: true,
           placementType: 'On-Campus',
+          offerType: drive.offerType || 'Full Time',
           companyName: drive.companyName,
           packageCTC: ctcNum,
           jobRole: evaluation.placedRole,
+          awaitingOfferLetter: true,
         };
 
         if (!Array.isArray(studentProfile.placementOffers)) {
@@ -827,35 +1056,116 @@ router.put('/drives/:id/evaluations', authorize('placement_officer', 'admin'), a
       }
 
       if (studentUser) {
-        await createNotification({
-          recipientId: studentId,
-          senderUser: req.user,
+        createNotification({
+          recipientId: studentUser._id || studentUser.id,
           type: 'announcement',
-          title: `🎉 CONGRATULATIONS! Placed at ${drive.companyName}!`,
-          message: `Hearty congratulations! You have been successfully selected for ${evaluation.placedRole} at ${drive.companyName} (${evaluation.placedCTC}).`,
-        });
+          title: `CONGRATULATIONS! Placed at ${drive.companyName}!`,
+          message: `You have been selected for ${evaluation.placedRole} at ${drive.companyName} (${evaluation.placedCTC}). Please upload your offer letter once received.`,
+        }).catch(() => {});
 
-        try {
-          await sendPlacementRoundEmail({
-            toEmail: studentUser.email,
-            recipientName: studentUser.name,
-            companyName: drive.companyName,
-            roundName: 'Final Offer',
-            status: 'Placed',
-            instructions: `Offer Role: ${evaluation.placedRole} | Package: ${evaluation.placedCTC}. Official offer letter dispatch and onboarding details will follow.`,
-          });
-        } catch (mailErr) {
-          console.warn('Mail dispatch failed:', mailErr.message);
-        }
+        sendPlacementRoundEmail({
+          toEmail: studentUser.email,
+          recipientName: studentUser.name,
+          companyName: drive.companyName,
+          roundName: 'Final Offer',
+          status: 'Placed',
+          instructions: `Offer Role: ${evaluation.placedRole} | Package: ${evaluation.placedCTC}. Please submit your offer letter on the portal once issued.`,
+        }).catch(() => {});
       }
     }
 
     await drive.save();
 
+    const sortedEvaluations = [...drive.roundEvaluations].sort((a, b) => (a.rollNumber || '').localeCompare(b.rollNumber || ''));
+
     return res.status(200).json({
       success: true,
       message: `Evaluation for ${evaluation.studentName} updated successfully.`,
       evaluation,
+      evaluations: sortedEvaluations,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/placement/drives/:id/evaluations/bulk
+// @desc    Bulk mark selected candidates as Passed/Failed/Absent for a specific round
+router.put('/drives/:id/evaluations/bulk', async (req, res) => {
+  try {
+    const { studentIds = [], roundNumber, status: rawStatus } = req.body;
+    const status = rawStatus === 'Cleared' ? 'Passed' : rawStatus;
+    if (!Array.isArray(studentIds) || studentIds.length === 0 || !roundNumber || !status) {
+      return res.status(400).json({ success: false, message: 'studentIds, roundNumber, and status are required.' });
+    }
+
+    const drive = await DepartmentDrive.findById(req.params.id);
+    if (!drive) {
+      return res.status(404).json({ success: false, message: 'Drive not found.' });
+    }
+
+    if (!isAuthorizedEvaluator(req.user, drive)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized to update round evaluations.' });
+    }
+
+    if (!Array.isArray(drive.roundEvaluations)) {
+      drive.roundEvaluations = [];
+    }
+
+    const idSet = new Set(studentIds.map(String));
+    const notifyIds = [];
+    let updatedCount = 0;
+
+    for (const ev of drive.roundEvaluations) {
+      const evIdStr = String(ev.studentId || ev._id || '');
+      if (!idSet.has(evIdStr)) continue;
+
+      const roundIndex = (ev.rounds || []).findIndex((r) => r.roundNumber === Number(roundNumber));
+      if (roundIndex === -1) continue;
+
+      ev.rounds[roundIndex].status = status;
+      ev.rounds[roundIndex].updatedAt = new Date();
+      updatedCount++;
+
+      if (status === 'Passed') {
+        const nextRound = ev.rounds[roundIndex + 1];
+        if (nextRound && (nextRound.status === '-' || nextRound.status === 'Failed')) {
+          nextRound.status = 'Pending';
+        }
+        if (ev.studentId) notifyIds.push(ev.studentId);
+      } else if (status === 'Failed') {
+        for (let i = roundIndex + 1; i < ev.rounds.length; i++) {
+          ev.rounds[i].status = '-';
+        }
+        ev.finalStatus = 'Not Placed';
+      } else if (status === 'Absent') {
+        ev.absentCount = (ev.absentCount || 0) + 1;
+        for (let i = roundIndex + 1; i < ev.rounds.length; i++) {
+          ev.rounds[i].status = 'Absent';
+          ev.rounds[i].remarks = 'Cascade Absent from Round ' + roundNumber;
+        }
+        ev.finalStatus = 'Not Placed';
+      }
+    }
+
+    await drive.save();
+
+    if (notifyIds.length > 0 && status === 'Passed') {
+      const rnd = (drive.rounds || []).find((r) => r.roundNumber === Number(roundNumber));
+      await createBulkNotifications({
+        recipientIds: notifyIds,
+        type: 'announcement',
+        title: `Round Cleared! ${drive.companyName} (${rnd?.roundName || 'Round ' + roundNumber})`,
+        message: `Congratulations! You have cleared ${rnd?.roundName || 'Round ' + roundNumber}. Check the portal for next round details.`,
+      });
+    }
+
+    const sortedEvaluations = [...drive.roundEvaluations].sort((a, b) => (a.rollNumber || '').localeCompare(b.rollNumber || ''));
+
+    return res.status(200).json({
+      success: true,
+      message: `Updated ${updatedCount} candidate(s) for Round ${roundNumber} -> ${status}.`,
+      evaluations: sortedEvaluations,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -864,7 +1174,7 @@ router.put('/drives/:id/evaluations', authorize('placement_officer', 'admin'), a
 
 // @route   PUT /api/placement/drives/:id/rounds
 // @desc    Add, modify, rename, or remove rounds of a drive dynamically
-router.put('/drives/:id/rounds', authorize('placement_officer', 'admin'), async (req, res) => {
+router.put('/drives/:id/rounds', authorize('placement_officer', 'placement_coordinator', 'department_coordinator', 'admin'), async (req, res) => {
   try {
     const { rounds } = req.body;
     if (!Array.isArray(rounds)) {
@@ -882,6 +1192,10 @@ router.put('/drives/:id/rounds', authorize('placement_officer', 'admin'), async 
     }));
 
     drive.rounds = formattedRounds;
+
+    if (!Array.isArray(drive.roundEvaluations)) {
+      drive.roundEvaluations = [];
+    }
 
     // Synchronize round evaluations for all opted students
     drive.roundEvaluations.forEach((ev) => {
@@ -1094,7 +1408,11 @@ router.get('/unwillingness/submissions', async (req, res) => {
       );
     }
 
-    // Sort by rollNumber
+    // Sort by rollNumber and ensure every submission exposes an _id fallback
+    submissions = submissions.map((sub) => ({
+      ...sub,
+      _id: sub._id || sub.id || sub.submissionId || sub.studentId || sub.rollNumber,
+    }));
     submissions.sort((a, b) => (a.rollNumber || '').localeCompare(b.rollNumber || ''));
 
     return res.status(200).json({
@@ -1111,43 +1429,303 @@ router.get('/unwillingness/submissions', async (req, res) => {
 // @desc    Placement officer permits a locked student to switch back to Placement
 router.put('/unwillingness/:submissionId/permit-placement', authorize('placement_officer', 'admin'), async (req, res) => {
   try {
-    const form = await PlacementUnwillingness.findOne({ 'submissions._id': req.params.submissionId });
-    if (!form) {
+    const targetId = String(req.params.submissionId || '').trim();
+    const form = await PlacementUnwillingness.findOne({ isActive: true }) || await PlacementUnwillingness.findOne({});
+    if (!form || !Array.isArray(form.submissions)) {
       return res.status(404).json({ success: false, message: 'Submission not found.' });
     }
 
-    const sub = form.submissions.id(req.params.submissionId);
-    if (!sub) {
+    const subIndex = form.submissions.findIndex((s) =>
+      String(s._id || '') === targetId ||
+      String(s.id || '') === targetId ||
+      String(s.submissionId || '') === targetId ||
+      String(s.studentId || '') === targetId ||
+      (s.rollNumber && s.rollNumber.trim().toUpperCase() === targetId.toUpperCase())
+    );
+    if (subIndex === -1) {
       return res.status(404).json({ success: false, message: 'Submission not found.' });
     }
 
+    const sub = { ...form.submissions[subIndex] };
     sub.allowPlacementSwitch = true;
     sub.isLocked = false;
-    sub.permittedBy = req.user._id;
+    sub.permittedBy = req.user._id || req.user.id;
     sub.permittedAt = new Date();
+    form.submissions[subIndex] = sub;
+    form.submissions = [...form.submissions];
 
     await form.save();
 
     // Allow student profile to select Placement
-    const profile = await StudentProfile.findOne({ userId: sub.studentId });
+    const profile = await StudentProfile.findOne({
+      $or: [
+        ...(sub.studentId ? [{ userId: String(sub.studentId) }] : []),
+        ...(sub.rollNumber ? [{ rollNumber: sub.rollNumber }] : []),
+      ],
+    });
     if (profile) {
-      profile.careerGoal.primaryGoal = 'Placement';
+      const existingGoal = (profile.careerGoal && typeof profile.careerGoal === 'object') ? { ...profile.careerGoal } : {};
+      existingGoal.primaryGoal = 'Placement';
+      profile.careerGoal = existingGoal;
       await profile.save();
     }
 
     // Notify student
-    await createNotification({
-      recipientId: sub.studentId,
-      senderUser: req.user,
-      type: 'announcement',
-      title: 'Placement Permission Granted',
-      message: 'The Placement Officer has approved your request to switch your career path to Campus Placement. You are now eligible to opt-in for upcoming placement drives.',
-      link: '/placement',
-    });
+    if (sub.studentId) {
+      await createNotification({
+        recipientId: sub.studentId,
+        senderUser: req.user,
+        type: 'announcement',
+        title: 'Placement Permission Granted',
+        message: 'The Placement Officer has approved your request to switch your career path to Campus Placement. You are now eligible to opt-in for upcoming placement drives.',
+        link: '/placement',
+      });
+    }
 
     return res.status(200).json({
       success: true,
       message: `Permission granted for ${sub.name} to opt-in for placement.`,
+      submission: sub,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ==========================================
+// 4B. PLACEMENT & INTERNSHIP OFFER LETTER FORM & SUBMISSIONS
+// ==========================================
+
+// @route   GET /api/placement/offer-letter/form
+// @desc    Get active offer letter collection form
+router.get('/offer-letter/form', async (req, res) => {
+  try {
+    let form = await PlacementOfferLetterForm.findOne({ isActive: true });
+    if (!form) {
+      form = await PlacementOfferLetterForm.create({
+        title: 'Institutional Placement & Internship Offer Letter Collection Form',
+        instructions: 'Submit your official offer letters for On-Campus / Off-Campus Full-Time Job Offers and Paid Internships. Upload the verified PDF/scanned copy of your offer letter. Once verified by the Placement Cell, your placement status will be updated to Placed in the institutional portal and recorded in all accreditation registries.',
+        isActive: true,
+        createdBy: req.user._id || req.user.id,
+        deadline: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000), // 90 days default
+        customFields: [],
+        submissions: [],
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      form,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/placement/offer-letter/form
+// @desc    Update offer letter form metadata & settings
+router.put('/offer-letter/form', authorize('placement_officer', 'admin'), async (req, res) => {
+  try {
+    const { title, instructions, sampleDocumentUrl, deadline, isActive, customFields } = req.body;
+
+    let form = await PlacementOfferLetterForm.findOne({ isActive: true });
+    if (!form) {
+      form = new PlacementOfferLetterForm({ createdBy: req.user._id || req.user.id });
+    }
+
+    if (title) form.title = title.trim();
+    if (instructions) form.instructions = instructions.trim();
+    if (sampleDocumentUrl !== undefined) form.sampleDocumentUrl = sampleDocumentUrl;
+    if (deadline) form.deadline = new Date(deadline);
+    if (isActive !== undefined) form.isActive = isActive;
+    if (Array.isArray(customFields)) form.customFields = customFields;
+
+    await form.save();
+
+    await logSystemEvent({
+      performedBy: req.user,
+      action: 'UPDATE_OFFER_LETTER_FORM',
+      details: `Placement Officer updated Offer Letter Collection Form settings.`,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Offer letter collection form settings updated successfully.',
+      form,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/placement/offer-letter/submissions
+// @desc    Get all offer letter submissions with filtering
+router.get('/offer-letter/submissions', async (req, res) => {
+  try {
+    const { department = 'all', status = 'all', search = '', offerType = 'all' } = req.query;
+
+    const form = await PlacementOfferLetterForm.findOne({ isActive: true });
+    if (!form) {
+      return res.status(200).json({ success: true, count: 0, submissions: [] });
+    }
+
+    let submissions = Array.isArray(form.submissions) ? [...form.submissions] : [];
+
+    if (department && department !== 'all') {
+      submissions = submissions.filter((s) => (s.department || '').toLowerCase() === department.toLowerCase());
+    }
+
+    if (status && status !== 'all') {
+      submissions = submissions.filter((s) => (s.status || '').toLowerCase() === status.toLowerCase());
+    }
+
+    if (offerType && offerType !== 'all') {
+      submissions = submissions.filter((s) => (s.offerType || '').toLowerCase() === offerType.toLowerCase());
+    }
+
+    if (search && search.trim()) {
+      const q = search.trim().toLowerCase();
+      submissions = submissions.filter(
+        (s) =>
+          (s.studentName || '').toLowerCase().includes(q) ||
+          (s.rollNumber || '').toLowerCase().includes(q) ||
+          (s.companyName || '').toLowerCase().includes(q) ||
+          (s.jobRole || '').toLowerCase().includes(q)
+      );
+    }
+
+    // Sort by submittedAt desc
+    submissions.sort((a, b) => new Date(b.submittedAt || 0) - new Date(a.submittedAt || 0));
+
+    return res.status(200).json({
+      success: true,
+      count: submissions.length,
+      submissions,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   PUT /api/placement/offer-letter/submissions/:submissionId/verify
+// @desc    Verify/Approve or Reject student's offer letter & mark as Placed in StudentProfile
+router.put('/offer-letter/submissions/:submissionId/verify', authorize('placement_officer', 'placement_coordinator', 'admin'), async (req, res) => {
+  try {
+    const { status, remarks = '', verifiedRole, verifiedCTC } = req.body; // status: 'Verified & Placed' | 'Rejected'
+    const { submissionId } = req.params;
+
+    const form = await PlacementOfferLetterForm.findOne({ isActive: true });
+    if (!form) {
+      return res.status(404).json({ success: false, message: 'Offer letter form not found.' });
+    }
+
+    if (!Array.isArray(form.submissions)) {
+      form.submissions = [];
+    }
+
+    const subIndex = form.submissions.findIndex((s) => String(s.id || s._id || s.submissionId) === String(submissionId));
+    if (subIndex === -1) {
+      return res.status(404).json({ success: false, message: 'Offer letter submission record not found.' });
+    }
+
+    const sub = form.submissions[subIndex];
+    sub.status = status || 'Verified & Placed';
+    sub.verificationRemarks = remarks;
+    sub.verifiedBy = req.user.name;
+    sub.verifiedAt = new Date();
+
+    if (verifiedRole) sub.jobRole = verifiedRole;
+    if (verifiedCTC) sub.packageCTC = verifiedCTC;
+
+    // If verified, mark student as Placed in StudentProfile
+    if (sub.status === 'Verified & Placed') {
+      const studentId = sub.studentId;
+      const profile = await StudentProfile.findOne({
+        $or: [
+          { userId: studentId },
+          { rollNumber: sub.rollNumber },
+          { email: sub.email }
+        ]
+      });
+
+      if (profile) {
+        const ctcNum = parseFloat(String(sub.packageCTC || '0').replace(/[^0-9.]/g, '')) || 0;
+        profile.isPlaced = 'Yes';
+        profile.placedCompany = sub.companyName;
+        profile.salaryPackage = ctcNum;
+        profile.jobRole = sub.jobRole;
+        profile.placementType = sub.placementType || 'On-Campus';
+        profile.placementStatus = {
+          isPlaced: true,
+          companyName: sub.companyName,
+          packageCTC: ctcNum,
+          jobRole: sub.jobRole,
+          placementType: sub.placementType || 'On-Campus',
+          offerType: sub.offerType || 'Full Time',
+          verified: true,
+          verifiedAt: new Date(),
+        };
+
+        if (!Array.isArray(profile.placementOffers)) {
+          profile.placementOffers = [];
+        }
+
+        const existingOfferIdx = profile.placementOffers.findIndex(
+          (o) => (o.companyName || '').toLowerCase() === (sub.companyName || '').toLowerCase()
+        );
+
+        const newOfferData = {
+          companyName: sub.companyName,
+          jobRole: sub.jobRole,
+          packageCTC: ctcNum,
+          placementType: sub.placementType || 'On-Campus',
+          offerType: sub.offerType || 'Full Time',
+          offerLetterUrl: sub.offerLetterUrl || '',
+          stipend: sub.stipend || '',
+          internshipDuration: sub.internshipDuration || '',
+          dateOfOffer: sub.joiningDate ? new Date(sub.joiningDate) : new Date(),
+          verified: true,
+        };
+
+        if (existingOfferIdx > -1) {
+          profile.placementOffers[existingOfferIdx] = newOfferData;
+        } else {
+          profile.placementOffers.push(newOfferData);
+        }
+
+        await profile.save();
+      }
+
+      // Send congratulations notification to student
+      await createNotification({
+        recipientId: sub.studentId,
+        senderUser: req.user,
+        type: 'announcement',
+        title: `🎉 Offer Letter Verified: ${sub.companyName}!`,
+        message: `Your offer letter for ${sub.jobRole} at ${sub.companyName} (${sub.packageCTC || sub.stipend || ''}) has been verified and registered. You are officially marked as Placed!`,
+      });
+    } else if (sub.status === 'Rejected') {
+      await createNotification({
+        recipientId: sub.studentId,
+        senderUser: req.user,
+        type: 'warning',
+        title: `Offer Letter Verification Update: ${sub.companyName}`,
+        message: `Your offer letter submission for ${sub.companyName} requires attention: ${remarks || 'Please re-upload a clear copy of your formal appointment/offer letter.'}`,
+      });
+    }
+
+    form.submissions[subIndex] = sub;
+    await form.save();
+
+    await logSystemEvent({
+      performedBy: req.user,
+      action: 'VERIFY_OFFER_LETTER',
+      details: `${req.user.name} verified offer letter for ${sub.studentName} (${sub.rollNumber}) at ${sub.companyName} -> ${sub.status}`,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Offer letter for ${sub.studentName} marked as ${sub.status}.`,
       submission: sub,
     });
   } catch (error) {

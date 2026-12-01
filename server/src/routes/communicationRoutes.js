@@ -1,12 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const mongoose = require('mongoose');
-const CommunicationMessage = require('../models/CommunicationMessage');
-const User = require('../models/User');
-const StudentProfile = require('../models/StudentProfile');
-const DepartmentDrive = require('../models/DepartmentDrive');
+const { CommunicationMessage, User, StudentProfile, DepartmentDrive } = require('../models');
+const prisma = require('../prisma');
 const { protect } = require('../middleware/auth');
-const { createNotification } = require('../services/notificationService');
+const { createNotification, createBulkNotifications } = require('../services/notificationService');
 
 // All communication routes require valid login
 router.use(protect);
@@ -102,16 +99,32 @@ router.get('/recipients', async (req, res) => {
     const { channel = 'general_channel', search = '' } = req.query;
     const userRole = req.user.role;
     const userDept = req.user.department || '';
+    const q = (search || '').trim();
 
-    let query = { isActive: { $ne: false }, _id: { $ne: req.user._id } };
+    let matchingUserIds = [];
+    if (q) {
+      const studentProfiles = await StudentProfile.find({
+        $or: [
+          { rollNumber: { $regex: q, $options: 'i' } },
+          { name: { $regex: q, $options: 'i' } },
+          { email: { $regex: q, $options: 'i' } },
+        ],
+      }).select('userId rollNumber name email').lean();
 
-    if (search && search.trim()) {
-      const q = search.trim();
+      matchingUserIds = studentProfiles.map((p) => p.userId).filter(Boolean);
+    }
+
+    let query = { isActive: { $ne: false }, _id: { $ne: req.user._id || req.user.id } };
+
+    if (q) {
       query.$or = [
         { name: { $regex: q, $options: 'i' } },
         { email: { $regex: q, $options: 'i' } },
         { rollNumber: { $regex: q, $options: 'i' } },
       ];
+      if (matchingUserIds.length > 0) {
+        query.$or.push({ _id: { $in: matchingUserIds } });
+      }
     }
 
     // Channel specific scoping:
@@ -126,6 +139,18 @@ router.get('/recipients', async (req, res) => {
       .sort({ name: 1 })
       .limit(100)
       .lean();
+
+    // Attach rollNumber from StudentProfile for any student users who have it in profile
+    const studentUserIds = users.filter((u) => u.role === 'student' && !u.rollNumber).map((u) => u._id);
+    if (studentUserIds.length > 0) {
+      const profiles = await StudentProfile.find({ userId: { $in: studentUserIds } }).select('userId rollNumber').lean();
+      const profileMap = new Map(profiles.map((p) => [String(p.userId), p.rollNumber]));
+      users.forEach((u) => {
+        if (!u.rollNumber && profileMap.has(String(u._id))) {
+          u.rollNumber = profileMap.get(String(u._id));
+        }
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -468,7 +493,7 @@ router.post('/messages', async (req, res) => {
 
     await newMessage.save();
 
-    // Notify relevant recipients
+    // Notify relevant recipients via fast bulk insert
     try {
       if (isDirectMessage && directRecipientObj?.userId) {
         await createNotification({
@@ -480,60 +505,42 @@ router.post('/messages', async (req, res) => {
           relatedId: newMessage._id,
         });
       } else if (channel === 'placement_announcements') {
-        const studentUsers = await User.find({ role: 'student', isActive: true }).select('_id');
-        for (const st of studentUsers) {
-          await createNotification({
-            recipientId: st._id,
-            senderUser: user,
-            type: 'announcement',
-            title: `Placement Announcement: ${subject}`,
-            message: content.length > 120 ? content.slice(0, 120) + '...' : content,
-            relatedId: newMessage._id,
-          });
-        }
+        const studentUsers = await User.find({ role: 'student', status: 'active' }).select('_id');
+        await createBulkNotifications({
+          recipientIds: studentUsers.map((s) => s._id || s.id).filter(Boolean),
+          type: 'announcement',
+          title: `Placement Announcement: ${subject}`,
+          message: content.length > 120 ? content.slice(0, 120) + '...' : content,
+        });
       } else if (channel === 'placement_queries') {
         const placementOfficers = await User.find({ role: { $in: ['placement_officer', 'admin'] } }).select('_id');
-        for (const po of placementOfficers) {
-          await createNotification({
-            recipientId: po._id,
-            senderUser: user,
-            type: 'message',
-            title: `Placement Query: ${subject}`,
-            message: `From ${user.name}: ${content.slice(0, 100)}`,
-            relatedId: newMessage._id,
-          });
-        }
+        await createBulkNotifications({
+          recipientIds: placementOfficers.map((p) => p._id || p.id).filter(Boolean),
+          type: 'message',
+          title: `Placement Query: ${subject}`,
+          message: `From ${user.name}: ${content.slice(0, 100)}`,
+        });
       } else if (channel === 'department_channel') {
         const deptUsers = await User.find({
           department: userDept,
           role: safeTargetGroup === 'all_mentors' ? 'mentor' : { $in: ['student', 'mentor'] },
-          isActive: true,
+          status: 'active',
           _id: { $ne: user._id },
         }).select('_id');
-        for (const u of deptUsers) {
-          await createNotification({
-            recipientId: u._id,
-            senderUser: user,
-            type: 'message',
-            title: `${userDept} Notice: ${subject}`,
-            message: content.slice(0, 100),
-            relatedId: newMessage._id,
-          });
-        }
+        await createBulkNotifications({
+          recipientIds: deptUsers.map((u) => u._id || u.id).filter(Boolean),
+          type: 'message',
+          title: `${userDept} Notice: ${subject}`,
+          message: content.slice(0, 100),
+        });
       } else if (channel === 'mentorship_channel' && menteesOnly) {
         const mentees = await StudentProfile.find({ mentorId: user._id }).select('userId');
-        for (const m of mentees) {
-          if (m.userId) {
-            await createNotification({
-              recipientId: m.userId,
-              senderUser: user,
-              type: 'message',
-              title: `Mentor Guidance: ${subject}`,
-              message: content.slice(0, 100),
-              relatedId: newMessage._id,
-            });
-          }
-        }
+        await createBulkNotifications({
+          recipientIds: mentees.map((m) => m.userId).filter(Boolean),
+          type: 'message',
+          title: `Mentor Guidance: ${subject}`,
+          message: content.slice(0, 100),
+        });
       }
     } catch (notifErr) {
       console.warn('Communication notification error:', notifErr.message);
@@ -636,55 +643,127 @@ router.post('/messages/:id/reply', async (req, res) => {
   }
 });
 
+// @route   PUT /api/communication/messages/:id
+// @desc    Allow creator of a message to edit subject/content
+router.put('/messages/:id', async (req, res) => {
+  try {
+    const { subject, content, priority } = req.body;
+    const thread = await CommunicationMessage.findById(req.params.id);
+    if (!thread) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+
+    const currentUserId = String(req.user._id || req.user.id || '');
+    const creatorId = String(thread.sender?.userId || thread.senderId || '');
+
+    if (creatorId !== currentUserId && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the creator of this message can edit it.',
+      });
+    }
+
+    if (subject && subject.trim()) thread.subject = subject.trim();
+    if (content && content.trim()) thread.content = content.trim();
+    if (priority) thread.priority = priority;
+    thread.editedAt = new Date();
+
+    await thread.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Message updated successfully.',
+      thread,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   DELETE /api/communication/messages/:id
+// @desc    Allow creator of a message to delete it
+router.delete('/messages/:id', async (req, res) => {
+  try {
+    const thread = await CommunicationMessage.findById(req.params.id);
+    if (!thread) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+
+    const currentUserId = String(req.user._id || req.user.id || '');
+    const creatorId = String(thread.sender?.userId || thread.senderId || '');
+
+    if (creatorId !== currentUserId && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the creator of this message can delete it.',
+      });
+    }
+
+    await CommunicationMessage.findByIdAndDelete(req.params.id);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Message deleted successfully.',
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // Auto-sync: Ensure existing active drives have corresponding announcement and query threads
 router.post('/sync-drive-threads', async (req, res) => {
   try {
-    const drives = await DepartmentDrive.find({ status: { $ne: 'Cancelled' } }).lean();
-    let createdCount = 0;
+    const [drives, existingThreads] = await Promise.all([
+      prisma.departmentDrive.findMany({
+        where: { status: { not: 'Cancelled' } },
+        select: { id: true, companyName: true, offerType: true, jobLocation: true, optInDeadline: true },
+      }),
+      prisma.communicationMessage.findMany({
+        where: { driveId: { not: null } },
+        select: { driveId: true, channel: true },
+      }),
+    ]);
+
+    const existingSet = new Set(existingThreads.map((t) => `${t.driveId}:${t.channel}`));
+    const toCreate = [];
 
     for (const drive of drives) {
-      // Check announcement thread
-      const existingAnn = await CommunicationMessage.findOne({
-        channel: 'placement_announcements',
-        driveId: drive._id,
-      });
-      if (!existingAnn) {
-        await CommunicationMessage.create({
-          sender: {
-            userId: req.user._id,
-            name: req.user.name,
-            email: req.user.email,
-            role: req.user.role,
-          },
+      const senderObj = {
+        userId: req.user._id || req.user.id,
+        name: req.user.name,
+        email: req.user.email,
+        role: req.user.role,
+      };
+
+      if (!existingSet.has(`${drive.id}:placement_announcements`)) {
+        toCreate.push({
+          sender: senderObj,
+          senderId: String(senderObj.userId),
+          senderName: senderObj.name,
+          senderRole: senderObj.role,
+          senderEmail: senderObj.email,
           department: 'Placement Cell',
           channel: 'placement_announcements',
-          driveId: drive._id,
+          driveId: drive.id,
           isReadOnly: true,
           messageType: 'announcement',
           subject: `[Drive Announcement] ${drive.companyName} - Campus Recruitment Details & Schedules`,
-          content: `Official announcement thread for ${drive.companyName}.\nOffer Type: ${drive.offerType || 'Full Time'}\nLocation: ${drive.jobLocation || 'Campus'}\nOpt-in Deadline: ${new Date(drive.optInDeadline).toLocaleString()}.\nFurther updates and shortlisted lists will be posted on this thread.`,
+          content: `Official announcement thread for ${drive.companyName}.\nOffer Type: ${drive.offerType || 'Full Time'}\nLocation: ${drive.jobLocation || 'Campus'}\nOpt-in Deadline: ${drive.optInDeadline ? new Date(drive.optInDeadline).toLocaleString() : 'Open'}.\nFurther updates and shortlisted lists will be posted on this thread.`,
           priority: 'Important',
           targetGroup: 'all',
         });
-        createdCount++;
       }
 
-      // Check query thread
-      const existingQuery = await CommunicationMessage.findOne({
-        channel: 'placement_queries',
-        driveId: drive._id,
-      });
-      if (!existingQuery) {
-        await CommunicationMessage.create({
-          sender: {
-            userId: req.user._id,
-            name: req.user.name,
-            email: req.user.email,
-            role: req.user.role,
-          },
+      if (!existingSet.has(`${drive.id}:placement_queries`)) {
+        toCreate.push({
+          sender: senderObj,
+          senderId: String(senderObj.userId),
+          senderName: senderObj.name,
+          senderRole: senderObj.role,
+          senderEmail: senderObj.email,
           department: 'Placement Cell',
           channel: 'placement_queries',
-          driveId: drive._id,
+          driveId: drive.id,
           isReadOnly: false,
           messageType: 'enquiry',
           subject: `[Queries] ${drive.companyName} - Student Doubts & Clarifications`,
@@ -692,11 +771,14 @@ router.post('/sync-drive-threads', async (req, res) => {
           priority: 'Normal',
           targetGroup: 'all',
         });
-        createdCount++;
       }
     }
 
-    return res.status(200).json({ success: true, createdCount });
+    if (toCreate.length > 0) {
+      await prisma.communicationMessage.createMany({ data: toCreate });
+    }
+
+    return res.status(200).json({ success: true, createdCount: toCreate.length });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

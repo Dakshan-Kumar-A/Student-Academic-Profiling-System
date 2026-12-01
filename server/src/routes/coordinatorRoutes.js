@@ -12,6 +12,13 @@ const { protect, authorize } = require('../middleware/auth');
 const { generateTempPassword, sendTempPasswordEmail } = require('../utils/mailer');
 const { logSystemEvent } = require('../utils/logger');
 const { createNotification, createBulkNotifications } = require('../services/notificationService');
+const prisma = require('../prisma');
+const {
+  DEPARTMENT_ALIASES,
+  getCanonicalDepartment,
+  getDepartmentAliases,
+  buildDepartmentFilter,
+} = require('../utils/departments');
 
 // Setup multer memory storage for excel file parsing
 const upload = multer({
@@ -36,173 +43,136 @@ const getCoordinatorDept = (req) => {
 };
 
 // ==========================================
-// 1. COMPREHENSIVE ANALYTICS DASHBOARD (PROBLEM STATEMENT ALIGNED)
+// 1. COMPREHENSIVE ANALYTICS DASHBOARD (FAST SINGLE-QUERY ENGINE)
 // ==========================================
 router.get('/analytics', async (req, res) => {
   try {
     const dept = req.query.department || getCoordinatorDept(req);
-    const andClauses = [];
+    const baseFilter = {};
 
     if (dept && dept !== 'all') {
-      andClauses.push({
-        $or: [
-          { department: { $regex: new RegExp(`^${dept}$`, 'i') } },
-          { department: dept },
-        ],
-      });
-    }
-
-    // Search by name, rollNumber, email
-    if (req.query.search && req.query.search.trim()) {
-      const q = req.query.search.trim();
-      andClauses.push({
-        $or: [
-          { name: { $regex: q, $options: 'i' } },
-          { rollNumber: { $regex: q, $options: 'i' } },
-          { email: { $regex: q, $options: 'i' } },
-        ],
-      });
-    }
-
-    // Optional dynamic dashboard filters
-    if (req.query.section && req.query.section !== 'all') {
-      andClauses.push({ section: req.query.section });
-    }
-    if (req.query.studentCategory && req.query.studentCategory !== 'all') {
-      andClauses.push({ studentCategory: req.query.studentCategory });
-    }
-    if (req.query.batch && req.query.batch !== 'all') {
-      andClauses.push({ batch: req.query.batch });
-    }
-    // Requirement 2: Career Goal and its conditional sub-filters
-    if (req.query.careerGoal && req.query.careerGoal !== 'all') {
-      andClauses.push({ 'careerGoal.primaryGoal': req.query.careerGoal });
-
-      if (req.query.careerGoal === 'Placement') {
-        if (req.query.isPlaced !== undefined && req.query.isPlaced !== '' && req.query.isPlaced !== 'all') {
-          andClauses.push({ 'placementStatus.isPlaced': req.query.isPlaced === 'true' });
-        }
-        if (req.query.placementType && req.query.placementType !== 'all') {
-          andClauses.push({ 'placementStatus.placementType': req.query.placementType });
-        }
-        if (req.query.domainInterest && req.query.domainInterest !== 'all') {
-          andClauses.push({ 'technicalProfile.domainInterest': { $regex: req.query.domainInterest, $options: 'i' } });
-        }
-      } else if (req.query.careerGoal === 'Higher Studies') {
-        if (req.query.studyLocation && req.query.studyLocation !== 'all') {
-          andClauses.push({ 'careerGoal.higherStudies.studyLocation': req.query.studyLocation });
-        }
-      } else if (req.query.careerGoal === 'Entrepreneurship') {
-        if (req.query.startupStage && req.query.startupStage !== 'all') {
-          andClauses.push({ 'careerGoal.entrepreneurship.currentStage': req.query.startupStage });
-        }
+      const deptClause = buildDepartmentFilter(dept);
+      if (deptClause) {
+        Object.assign(baseFilter, deptClause);
       }
     }
 
-    // Requirement 2 & 3: Arrear Status - Standing vs History Arrears as separate entities
-    const { arrearFilter, hasArrears, arrearCount, arrearStatusType } = req.query;
-    const effectiveArrearFilter = arrearFilter || (hasArrears === 'yes' ? 'standing' : hasArrears === 'no' ? 'none' : 'all');
-
-    if (effectiveArrearFilter === 'none') {
-      // Clean academic record - zero standing arrears AND zero history
-      andClauses.push({
-        $and: [
-          {
-            $or: [
-              { standingArrearsCount: 0 },
-              { standingArrearsCount: { $exists: false } },
-              { standingArrearsCount: null },
-            ],
-          },
-          {
-            $or: [
-              { arrears: { $size: 0 } },
-              { arrears: { $exists: false } },
-              { arrears: null },
-              { historyArrearsCount: 0 },
-              { historyArrearsCount: { $exists: false } },
-              { historyArrearsCount: null },
-            ],
-          },
-        ],
-      });
-    } else if (effectiveArrearFilter === 'standing') {
-      // Has standing/pending arrears
-      let countQuery = { $gt: 0 };
-      if (arrearCount && arrearCount !== 'all') {
-        if (arrearCount === '3+') countQuery = { $gte: 3 };
-        else countQuery = Number(arrearCount);
-      }
-      andClauses.push({ standingArrearsCount: countQuery });
-
-      if (arrearStatusType === 'cleared') {
-        andClauses.push({ 'arrears.currentStatus': 'Cleared' });
-      } else if (arrearStatusType === 'standing') {
-        andClauses.push({ 'arrears.currentStatus': 'Pending' });
-      }
-    } else if (effectiveArrearFilter === 'history') {
-      // Has history of arrears (either standing active or previously cleared)
-      andClauses.push({
-        $or: [
-          { standingArrearsCount: { $gt: 0 } },
-          { historyArrearsCount: { $gt: 0 } },
-          { arrears: { $exists: true, $not: { $size: 0 } } },
-        ],
-      });
-
-      if (arrearStatusType === 'cleared') {
-        andClauses.push({
-          $or: [
-            { standingArrearsCount: 0 },
-            { standingArrearsCount: { $exists: false } },
-            { standingArrearsCount: null },
-          ],
-        });
-        andClauses.push({ 'arrears.currentStatus': 'Cleared' });
-      } else if (arrearStatusType === 'standing') {
-        andClauses.push({ standingArrearsCount: { $gt: 0 } });
-      }
-
-      if (arrearCount && arrearCount !== 'all') {
-        if (arrearStatusType === 'cleared') {
-          andClauses.push({ clearedArrearsCount: arrearCount === '3+' ? { $gte: 3 } : Number(arrearCount) });
-        } else {
-          andClauses.push({
-            $or: [
-              { standingArrearsCount: arrearCount === '3+' ? { $gte: 3 } : Number(arrearCount) },
-              { historyArrearsCount: arrearCount === '3+' ? { $gte: 3 } : Number(arrearCount) },
-            ],
-          });
-        }
-      }
-    }
-
-    if (req.query.mentorStatus === 'assigned') {
-      andClauses.push({ mentorId: { $ne: null } });
-    } else if (req.query.mentorStatus === 'unassigned') {
-      andClauses.push({ $or: [{ mentorId: null }, { mentorId: { $exists: false } }] });
-    }
-
-    if (req.query.cgpaMin || req.query.cgpaMax) {
-      const cgpaRange = {};
-      if (req.query.cgpaMin) cgpaRange.$gte = Number(req.query.cgpaMin);
-      if (req.query.cgpaMax) cgpaRange.$lte = Number(req.query.cgpaMax);
-      andClauses.push({ currentCGPA: cgpaRange });
-    }
-
-    if (req.query.cgpaBracket && req.query.cgpaBracket !== 'all') {
-      if (req.query.cgpaBracket === '9+') andClauses.push({ currentCGPA: { $gte: 9.0 } });
-      else if (req.query.cgpaBracket === '8-9') andClauses.push({ currentCGPA: { $gte: 8.0, $lt: 9.0 } });
-      else if (req.query.cgpaBracket === '7-8') andClauses.push({ currentCGPA: { $gte: 7.0, $lt: 8.0 } });
-      else if (req.query.cgpaBracket === '6-7') andClauses.push({ currentCGPA: { $gte: 6.0, $lt: 7.0 } });
-      else if (req.query.cgpaBracket === '<6') andClauses.push({ currentCGPA: { $lt: 6.0 } });
-    }
-
-    const filter = andClauses.length > 0 ? { $and: andClauses } : {};
-
-    const profiles = await StudentProfile.find(filter)
+    const rawProfiles = await StudentProfile.find(baseFilter)
       .populate('mentorId', 'name email')
       .lean();
+
+    const {
+      search,
+      section,
+      studentCategory,
+      batch,
+      careerGoal,
+      isPlaced,
+      placementType,
+      domainInterest,
+      studyLocation,
+      startupStage,
+      arrearFilter,
+      hasArrears,
+      arrearCount,
+      arrearStatusType,
+      mentorStatus,
+      cgpaMin,
+      cgpaMax,
+      cgpaBracket,
+    } = req.query;
+
+    const effectiveArrearFilter = arrearFilter || (hasArrears === 'yes' ? 'standing' : hasArrears === 'no' ? 'none' : 'all');
+
+    const profiles = rawProfiles.filter((p) => {
+      if (search && search.trim()) {
+        const q = search.trim().toLowerCase();
+        const match =
+          (p.name || '').toLowerCase().includes(q) ||
+          (p.rollNumber || '').toLowerCase().includes(q) ||
+          (p.email || '').toLowerCase().includes(q);
+        if (!match) return false;
+      }
+
+      if (section && section !== 'all' && (p.section || 'A') !== section) return false;
+      if (studentCategory && studentCategory !== 'all' && (p.studentCategory || 'Day Scholar') !== studentCategory) return false;
+      if (batch && batch !== 'all' && p.batch !== batch) return false;
+
+      const pGoal = typeof p.careerGoal === 'object' ? (p.careerGoal?.primaryGoal || 'Undecided') : (p.careerGoal || 'Undecided');
+      if (careerGoal && careerGoal !== 'all') {
+        if (pGoal !== careerGoal) return false;
+        if (careerGoal === 'Placement') {
+          if (isPlaced !== undefined && isPlaced !== '' && isPlaced !== 'all') {
+            const wantPlaced = isPlaced === 'true' || isPlaced === true;
+            if (Boolean(p.placementStatus?.isPlaced) !== wantPlaced) return false;
+          }
+          if (placementType && placementType !== 'all') {
+            if ((p.placementStatus?.placementType || '') !== placementType) return false;
+          }
+          if (domainInterest && domainInterest !== 'all') {
+            const dom = (p.technicalProfile?.domainInterest || '').toLowerCase();
+            if (!dom.includes(domainInterest.toLowerCase())) return false;
+          }
+        } else if (careerGoal === 'Higher Studies') {
+          if (studyLocation && studyLocation !== 'all') {
+            if ((p.careerGoal?.higherStudies?.studyLocation || '') !== studyLocation) return false;
+          }
+        } else if (careerGoal === 'Entrepreneurship') {
+          if (startupStage && startupStage !== 'all') {
+            if ((p.careerGoal?.entrepreneurship?.currentStage || '') !== startupStage) return false;
+          }
+        }
+      }
+
+      // Accurate Standing vs History vs Cleared Arrears filtering
+      const arrList = Array.isArray(p.arrears) ? p.arrears : [];
+      const pendingFromArr = arrList.filter((a) => a.currentStatus !== 'Cleared').length;
+      const clearedFromArr = arrList.filter((a) => a.currentStatus === 'Cleared').length;
+      const standingCount = Math.max(Number(p.standingArrearsCount) || 0, pendingFromArr);
+      const clearedCount = Math.max(Number(p.clearedArrearsCount) || 0, clearedFromArr);
+      const historyCount = Math.max(Number(p.historyArrearsCount) || 0, arrList.length, standingCount + clearedCount);
+
+      if (effectiveArrearFilter === 'none') {
+        if (standingCount > 0 || historyCount > 0) return false;
+      } else if (effectiveArrearFilter === 'standing') {
+        if (standingCount === 0) return false;
+        if (arrearStatusType === 'cleared' && clearedCount === 0) return false;
+        if (arrearCount && arrearCount !== 'all') {
+          if (arrearCount === '3+' && standingCount < 3) return false;
+          else if (arrearCount !== '3+' && standingCount !== Number(arrearCount)) return false;
+        }
+      } else if (effectiveArrearFilter === 'history') {
+        if (historyCount === 0 && standingCount === 0) return false;
+        if (arrearStatusType === 'cleared') {
+          // Students who had arrears and cleared them (standing is 0 and cleared > 0)
+          if (standingCount > 0 || clearedCount === 0) return false;
+        } else if (arrearStatusType === 'standing') {
+          if (standingCount === 0) return false;
+        }
+        if (arrearCount && arrearCount !== 'all') {
+          const metricCount = arrearStatusType === 'cleared' ? clearedCount : arrearStatusType === 'standing' ? standingCount : historyCount;
+          if (arrearCount === '3+' && metricCount < 3) return false;
+          else if (arrearCount !== '3+' && metricCount !== Number(arrearCount)) return false;
+        }
+      }
+
+      if (mentorStatus === 'assigned' && !p.mentorId) return false;
+      if (mentorStatus === 'unassigned' && p.mentorId) return false;
+
+      const cgpa = Number(p.currentCGPA) || 0;
+      if (cgpaMin && cgpa < Number(cgpaMin)) return false;
+      if (cgpaMax && cgpa > Number(cgpaMax)) return false;
+
+      if (cgpaBracket && cgpaBracket !== 'all') {
+        if (cgpaBracket === '9+' && cgpa < 9.0) return false;
+        else if (cgpaBracket === '8-9' && (cgpa < 8.0 || cgpa >= 9.0)) return false;
+        else if (cgpaBracket === '7-8' && (cgpa < 7.0 || cgpa >= 8.0)) return false;
+        else if (cgpaBracket === '6-7' && (cgpa < 6.0 || cgpa >= 7.0)) return false;
+        else if (cgpaBracket === '<6' && cgpa >= 6.0) return false;
+      }
+
+      return true;
+    });
 
     const totalStudents = profiles.length;
 
@@ -570,7 +540,12 @@ router.get('/analytics', async (req, res) => {
 // Build search & multi-filter query for students
 const buildStudentFilterQuery = (dept, queryParams) => {
   const query = {};
-  if (dept) query.department = dept;
+  if (dept && dept !== 'all') {
+    const deptClause = buildDepartmentFilter(dept);
+    if (deptClause && deptClause.department) {
+      query.department = deptClause.department;
+    }
+  }
 
   const {
     search,
@@ -867,7 +842,12 @@ router.put('/students/:id', async (req, res) => {
     if (studentCategory) profile.studentCategory = studentCategory;
     if (hostelName !== undefined) profile.hostelName = hostelName;
     if (distanceFromCollege !== undefined) profile.distanceFromCollege = Number(distanceFromCollege);
-    if (mentorId !== undefined) profile.mentorId = mentorId ? mentorId : null;
+    if (mentorId !== undefined) {
+      profile.mentorId = mentorId ? String(mentorId) : null;
+      if (profile.userId) {
+        await User.findByIdAndUpdate(profile.userId, { mentorId: profile.mentorId });
+      }
+    }
     if (currentCGPA !== undefined) profile.currentCGPA = Number(currentCGPA);
     if (placementStatus) profile.placementStatus = { ...profile.placementStatus, ...placementStatus };
     if (careerGoal) profile.careerGoal = { ...profile.careerGoal, ...careerGoal };
@@ -1131,23 +1111,35 @@ router.get('/mentors', async (req, res) => {
   try {
     const dept = req.query.department || getCoordinatorDept(req);
     const filter = { role: 'mentor' };
-    if (dept) filter.department = dept;
+    const deptClause = buildDepartmentFilter(dept);
+    if (deptClause) {
+      if (deptClause.department) filter.department = deptClause.department;
+      else if (deptClause.$or) filter.$or = deptClause.$or;
+    }
 
     const mentors = await User.find(filter)
       .select('name email department status lastLogin createdAt')
       .sort({ name: 1 })
       .lean();
 
-    // Attach student count assigned to each mentor
-    const mentorsWithCount = await Promise.all(
-      mentors.map(async (m) => {
-        const assignedCount = await StudentProfile.countDocuments({ mentorId: m._id });
-        return {
-          ...m,
-          assignedStudentCount: assignedCount,
-        };
-      })
-    );
+    // Attach student count assigned to each mentor via single batch query
+    const mentorIds = mentors.map((m) => String(m._id || m.id));
+    const counts = mentorIds.length > 0
+      ? await prisma.studentProfile.groupBy({
+          by: ['mentorId'],
+          where: { mentorId: { in: mentorIds } },
+          _count: { id: true },
+        })
+      : [];
+    const countMap = new Map(counts.map((c) => [String(c.mentorId), c._count.id]));
+
+    const mentorsWithCount = mentors.map((m) => {
+      const mentorId = String(m._id || m.id);
+      return {
+        ...m,
+        assignedStudentCount: countMap.get(mentorId) || 0,
+      };
+    });
 
     return res.status(200).json({
       success: true,
@@ -1163,7 +1155,7 @@ router.get('/mentors', async (req, res) => {
 // @desc    Add mentor (name, email, department) & send single-use 24-hr temp password
 router.post('/mentors', async (req, res) => {
   const { name, email, department } = req.body;
-  const dept = department || getCoordinatorDept(req);
+  const dept = getCanonicalDepartment(department || getCoordinatorDept(req));
 
   if (!name || !email) {
     return res.status(400).json({
@@ -1250,7 +1242,7 @@ router.put('/mentors/:id', async (req, res) => {
     }
 
     if (name) mentor.name = name.trim();
-    if (department) mentor.department = department.trim();
+    if (department) mentor.department = getCanonicalDepartment(department);
     if (status) mentor.status = status;
     if (email && email.toLowerCase().trim() !== mentor.email) {
       const emailExists = await User.findOne({ email: email.toLowerCase().trim(), _id: { $ne: mentor._id } });
@@ -1332,19 +1324,23 @@ router.post('/assign-mentor', async (req, res) => {
     }
 
     // Update StudentProfiles
-    const updatePayload = { mentorId: mentorId || null };
+    const cleanStudentProfileIds = studentProfileIds.map((id) => String(id)).filter(Boolean);
+    const updatePayload = { mentorId: mentorId ? String(mentorId) : null };
     await StudentProfile.updateMany(
-      { _id: { $in: studentProfileIds } },
+      { _id: { $in: cleanStudentProfileIds } },
       { $set: updatePayload }
     );
 
     // Also sync User records
-    const profiles = await StudentProfile.find({ _id: { $in: studentProfileIds } }).select('userId');
-    const userIds = profiles.map(p => p.userId).filter(Boolean);
+    const profiles = await StudentProfile.find({ _id: { $in: cleanStudentProfileIds } }).select('userId');
+    const userIds = profiles
+      .map((p) => (typeof p.userId === 'object' && p.userId ? (p.userId.id || p.userId._id) : p.userId))
+      .filter(Boolean)
+      .map((id) => String(id));
     if (userIds.length > 0) {
       await User.updateMany(
         { _id: { $in: userIds } },
-        { $set: { mentorId: mentorId || null } }
+        { $set: { mentorId: mentorId ? String(mentorId) : null } }
       );
     }
 
@@ -1697,6 +1693,9 @@ router.delete('/drives/:id', async (req, res) => {
     }
 
     await DepartmentDrive.findByIdAndDelete(req.params.id);
+    await prisma.communicationMessage.deleteMany({
+      where: { driveId: String(req.params.id) },
+    });
 
     return res.status(200).json({
       success: true,
@@ -1947,8 +1946,11 @@ router.post('/drives/:id/opt-in', async (req, res) => {
     }
 
     // 5. Update or Add Opt-In Record
+    if (!Array.isArray(drive.optIns)) {
+      drive.optIns = Array.isArray(drive.optInStudents) ? drive.optInStudents : [];
+    }
     const existingIndex = drive.optIns.findIndex(
-      (o) => o.studentId.toString() === targetStudentUserId.toString()
+      (o) => String(o.studentId) === String(targetStudentUserId)
     );
 
     const optInData = {
@@ -2004,8 +2006,11 @@ router.post('/drives/:id/opt-out', async (req, res) => {
       });
     }
 
+    if (!Array.isArray(drive.optIns)) {
+      drive.optIns = Array.isArray(drive.optInStudents) ? drive.optInStudents : [];
+    }
     const existingIndex = drive.optIns.findIndex(
-      (o) => o.studentId.toString() === targetStudentUserId.toString()
+      (o) => String(o.studentId) === String(targetStudentUserId)
     );
 
     if (existingIndex >= 0) {
@@ -2170,6 +2175,45 @@ router.get('/drives/:id/export-excel', async (req, res) => {
       }
     });
 
+    // ------------------------------------------
+    // SHEET 4: ROUND EVALUATIONS
+    // ------------------------------------------
+    const evaluations = drive.roundEvaluations || [];
+    const rounds = drive.rounds || [];
+    const roundEvalData = evaluations.map((ev) => {
+      const row = {
+        'Roll Number': ev.rollNumber,
+        'Student Name': ev.studentName,
+        'Department': ev.department,
+      };
+      rounds.forEach((r, idx) => {
+        const studentRound = (ev.rounds || []).find((sr) => sr.roundNumber === (r.roundNumber || idx + 1));
+        row[`Round ${r.roundNumber || idx + 1}: ${r.roundName}`] = studentRound ? studentRound.status : '-';
+        row[`Round ${r.roundNumber || idx + 1} Remarks`] = studentRound ? studentRound.remarks || '-' : '-';
+      });
+      row['Absent Count'] = ev.absentCount || 0;
+      row['Final Status'] = ev.finalStatus || 'Not Placed';
+      row['Placed Role'] = ev.placedRole || '-';
+      row['Placed CTC'] = ev.placedCTC || '-';
+      return row;
+    });
+
+    // ------------------------------------------
+    // SHEET 5: PLACED STUDENTS
+    // ------------------------------------------
+    const placedStudentsData = evaluations
+      .filter((ev) => ev.finalStatus === 'Placed')
+      .map((ev) => ({
+        'Roll Number': ev.rollNumber,
+        'Student Name': ev.studentName,
+        'Department': ev.department,
+        'Company Name': drive.companyName,
+        'Placed Role': ev.placedRole || 'Selected Role',
+        'Placed Package CTC': ev.placedCTC || 'Agreed Package',
+        'Offer Type': drive.offerType || 'Full Time',
+        'Final Status': 'Placed',
+      }));
+
     // Build Excel Workbook with multiple sheets
     const workbook = xlsx.utils.book_new();
 
@@ -2181,6 +2225,12 @@ router.get('/drives/:id/export-excel', async (req, res) => {
 
     const ws3 = xlsx.utils.json_to_sheet(optedOutData.length > 0 ? optedOutData : [{ Note: 'No opted-out students.' }]);
     xlsx.utils.book_append_sheet(workbook, ws3, 'Opted-Out or Expired');
+
+    const ws4 = xlsx.utils.json_to_sheet(roundEvalData.length > 0 ? roundEvalData : [{ Note: 'No round evaluations recorded.' }]);
+    xlsx.utils.book_append_sheet(workbook, ws4, 'Round Evaluations');
+
+    const ws5 = xlsx.utils.json_to_sheet(placedStudentsData.length > 0 ? placedStudentsData : [{ Note: 'No students placed yet.' }]);
+    xlsx.utils.book_append_sheet(workbook, ws5, 'Placed Students');
 
     const buffer = xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx' });
 

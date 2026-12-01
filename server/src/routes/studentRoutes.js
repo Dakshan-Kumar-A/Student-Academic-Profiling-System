@@ -1,18 +1,13 @@
 const express = require('express');
 const router = express.Router();
-const mongoose = require('mongoose');
 const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
-const StudentProfile = require('../models/StudentProfile');
-const DepartmentDrive = require('../models/DepartmentDrive');
-const PlacementUnwillingness = require('../models/PlacementUnwillingness');
-const PlacementPolicy = require('../models/PlacementPolicy');
-const CommunicationMessage = require('../models/CommunicationMessage');
-const User = require('../models/User');
+const { StudentProfile, DepartmentDrive, PlacementUnwillingness, PlacementOfferLetterForm, PlacementPolicy, CommunicationMessage, User } = require('../models');
 const { protect, authorize } = require('../middleware/auth');
 const { logSystemEvent } = require('../utils/logger');
 const { createNotification } = require('../services/notificationService');
+const { getCanonicalDepartment, getDepartmentAliases } = require('../utils/departments');
 
 // Configure disk storage for student resumes
 const resumeStorageDir = path.join(__dirname, '../../uploads/resumes');
@@ -75,9 +70,11 @@ const getOrCreateProfile = async (user) => {
 router.get('/profile', async (req, res) => {
   try {
     const profile = await getOrCreateProfile(req.user);
-    const populated = await StudentProfile.findById(profile._id)
-      .populate('mentorId', 'name email designation department')
-      .populate('userId', 'email name role isProfileCompleted');
+    const [populated, activeForm] = await Promise.all([
+      StudentProfile.findById(profile._id)
+        .populate('mentorId', 'name email designation department'),
+      PlacementUnwillingness.findOne({ isActive: true }).lean(),
+    ]);
 
     const profileData = populated ? populated.toObject() : {};
     const primaryGoal = typeof profileData.careerGoal === 'object'
@@ -86,7 +83,6 @@ router.get('/profile', async (req, res) => {
     profileData.careerGoal = primaryGoal;
 
     // Also check unwillingness status to inform UI if careerGoal is locked
-    const activeForm = await PlacementUnwillingness.findOne({ isActive: true }).lean();
     let unwillingnessStatus = null;
     if (activeForm && activeForm.submissions) {
       const sub = activeForm.submissions.find(s =>
@@ -120,8 +116,15 @@ router.put('/profile', async (req, res) => {
     const profile = await getOrCreateProfile(req.user);
     const updates = req.body;
 
+    const currentPrimaryGoal = typeof profile.careerGoal === 'object'
+      ? (profile.careerGoal?.primaryGoal || 'Undecided')
+      : (profile.careerGoal || 'Undecided');
+    const incomingGoalStr = updates.careerGoal !== undefined
+      ? (typeof updates.careerGoal === 'object' ? (updates.careerGoal?.primaryGoal || 'Undecided') : updates.careerGoal)
+      : undefined;
+
     // Check Unwillingness Lock: If student submitted unwillingness form, locked, and not permitted switch
-    if (updates.careerGoal && updates.careerGoal.toLowerCase() === 'placement' && profile.careerGoal !== 'Placement') {
+    if (incomingGoalStr && incomingGoalStr.toLowerCase() === 'placement' && currentPrimaryGoal.toLowerCase() !== 'placement') {
       const activeForm = await PlacementUnwillingness.findOne({ isActive: true }).lean();
       if (activeForm && activeForm.submissions) {
         const sub = activeForm.submissions.find(s =>
@@ -137,87 +140,141 @@ router.put('/profile', async (req, res) => {
       }
     }
 
-    // Dynamic field cleanup based on career goal choice
-    if (updates.careerGoal) {
-      const goal = updates.careerGoal.toLowerCase();
-      if (goal !== 'placement') {
-        // Clear or nil out placement-only fields
-        updates.isPlaced = 'No';
-        updates.placedCompany = '';
-        updates.salaryPackage = 0;
-        updates.placementType = 'On-Campus';
-        updates.jobRole = '';
-      }
-      if (!goal.includes('higher')) {
-        updates.higherStudiesDetails = {
-          degree: '',
-          institution: '',
-          fieldOfStudy: '',
-          admissionYear: '',
-          examQualified: '',
-          score: '',
-          targetDegree: '',
-          targetInstitution: '',
-          countryPreference: '',
-        };
-      }
-      if (!goal.includes('entrepreneur')) {
-        updates.entrepreneurshipDetails = {
-          companyName: '',
-          startupName: '',
-          industry: '',
-          currentStage: 'Idea',
-          fundingStatus: '',
-          teamSize: 0,
-          annualRevenue: '',
-          designation: '',
-          summary: '',
-        };
-      }
-    }
-
-    // Apply allowed fields to profile
-    const allowedKeys = [
-      'name', 'registerNumber', 'personalEmail', 'contactNumber', 'residentialAddress',
-      'studentCategory', 'hostelName', 'distanceToCollege', 'gender', 'dateOfBirth',
-      'fatherDetails', 'motherDetails', 'guardianDetails', 'emergencyContactNumber',
-      'firstGenGraduate', 'scholarshipAvailed', 'mentorshipGuidanceRequired',
-      'semesters', 'currentCGPA', 'arrears', 'technicalSkills', 'languages', 'domainInterest',
-      'certifications', 'projects', 'hackathons', 'internshipExperience',
-      'githubProfile', 'linkedinProfile', 'hackerrankProfile', 'hackerearthProfile',
-      'communicationSkillLevel', 'aptitudeSkillLevel', 'selfEvaluation',
-      'higherStudiesDetails', 'entrepreneurshipDetails', 'resumeUrl', 'resume',
+    // Apply canonical direct fields
+    const directKeys = [
+      'name', 'registerNumber', 'personalEmail', 'residentialAddress',
+      'studentCategory', 'hostelName', 'gender',
+      'semesters', 'currentCGPA', 'arrears', 'technicalSkills',
+      'certifications', 'projects', 'selfEvaluation', 'resumeUrl', 'resume',
     ];
-
-    allowedKeys.forEach((key) => {
+    directKeys.forEach((key) => {
       if (updates[key] !== undefined) {
         profile[key] = updates[key];
       }
     });
 
-    if (updates.careerGoal !== undefined) {
-      const goalStr = typeof updates.careerGoal === 'object'
-        ? (updates.careerGoal?.primaryGoal || 'Undecided')
-        : updates.careerGoal;
-      if (!profile.careerGoal || typeof profile.careerGoal !== 'object') {
-        profile.careerGoal = { primaryGoal: goalStr };
-      } else {
-        profile.careerGoal.primaryGoal = goalStr;
+    // Map UI field names to canonical PostgreSQL columns
+    if (updates.contactNumber !== undefined || updates.mobileNumber !== undefined) {
+      profile.mobileNumber = updates.mobileNumber !== undefined ? updates.mobileNumber : updates.contactNumber;
+    }
+    if (updates.dateOfBirth !== undefined || updates.dob !== undefined) {
+      profile.dob = updates.dob !== undefined ? updates.dob : updates.dateOfBirth;
+    }
+    if (updates.distanceToCollege !== undefined || updates.distanceFromCollege !== undefined) {
+      profile.distanceFromCollege = Number(updates.distanceFromCollege !== undefined ? updates.distanceFromCollege : updates.distanceToCollege) || 0;
+    }
+
+    // Map parent & family details into canonical `parentDetails` JSONB
+    const existingPD = (profile.parentDetails && typeof profile.parentDetails === 'object') ? { ...profile.parentDetails } : {};
+    if (updates.parentDetails && typeof updates.parentDetails === 'object') {
+      Object.assign(existingPD, updates.parentDetails);
+    }
+    if (updates.fatherDetails && typeof updates.fatherDetails === 'object') {
+      existingPD.fatherName = updates.fatherDetails.name ?? existingPD.fatherName ?? '';
+      existingPD.fatherOccupation = updates.fatherDetails.occupation ?? existingPD.fatherOccupation ?? '';
+      existingPD.fatherContact = updates.fatherDetails.contactNumber ?? existingPD.fatherContact ?? '';
+    }
+    if (updates.motherDetails && typeof updates.motherDetails === 'object') {
+      existingPD.motherName = updates.motherDetails.name ?? existingPD.motherName ?? '';
+      existingPD.motherOccupation = updates.motherDetails.occupation ?? existingPD.motherOccupation ?? '';
+      existingPD.motherContact = updates.motherDetails.contactNumber ?? existingPD.motherContact ?? '';
+    }
+    if (updates.emergencyContactNumber !== undefined) existingPD.emergencyContact = updates.emergencyContactNumber;
+    if (updates.firstGenGraduate !== undefined) existingPD.firstGenerationGraduate = updates.firstGenGraduate;
+    if (updates.scholarshipAvailed !== undefined) existingPD.scholarshipReceived = updates.scholarshipAvailed;
+    if (updates.mentorshipGuidanceRequired !== undefined) existingPD.financialGuidanceRequired = updates.mentorshipGuidanceRequired;
+    profile.parentDetails = existingPD;
+
+    // Map technical & portfolio details into canonical `technicalProfile` & `skills`
+    const existingTP = (profile.technicalProfile && typeof profile.technicalProfile === 'object') ? { ...profile.technicalProfile } : {};
+    if (updates.technicalProfile && typeof updates.technicalProfile === 'object') {
+      Object.assign(existingTP, updates.technicalProfile);
+    }
+    if (updates.domainInterest !== undefined) existingTP.domainInterest = updates.domainInterest;
+    if (updates.languages !== undefined) existingTP.languages = updates.languages;
+    if (updates.technicalSkills !== undefined) {
+      profile.skills = updates.technicalSkills;
+      existingTP.programmingLanguages = updates.technicalSkills;
+    }
+    if (updates.projects !== undefined) existingTP.projects = updates.projects;
+    if (updates.certifications !== undefined) existingTP.certifications = updates.certifications;
+    if (updates.hackathons !== undefined) existingTP.hackathons = updates.hackathons;
+    if (updates.internshipExperience !== undefined) existingTP.internshipExperience = updates.internshipExperience;
+    if (updates.communicationSkillLevel !== undefined) existingTP.communicationSkillLevel = updates.communicationSkillLevel;
+    if (updates.aptitudeSkillLevel !== undefined) existingTP.aptitudeSkillLevel = updates.aptitudeSkillLevel;
+
+    const links = (existingTP.profileLinks && typeof existingTP.profileLinks === 'object') ? { ...existingTP.profileLinks } : {};
+    if (updates.githubProfile !== undefined) links.github = updates.githubProfile;
+    if (updates.linkedinProfile !== undefined) links.linkedin = updates.linkedinProfile;
+    if (updates.hackerrankProfile !== undefined) links.hackerrank = updates.hackerrankProfile;
+    if (updates.hackerearthProfile !== undefined) links.hackerearth = updates.hackerearthProfile;
+    existingTP.profileLinks = links;
+    profile.technicalProfile = existingTP;
+
+    // Dynamic career goal updates and cleanup across all ends
+    const existingCG = (profile.careerGoal && typeof profile.careerGoal === 'object') ? { ...profile.careerGoal } : { primaryGoal: currentPrimaryGoal };
+    const existingCP = (profile.careerPreferences && typeof profile.careerPreferences === 'object') ? { ...profile.careerPreferences } : {};
+
+    if (incomingGoalStr !== undefined) {
+      existingCG.primaryGoal = incomingGoalStr;
+      const goalLower = incomingGoalStr.toLowerCase();
+      if (goalLower !== 'placement') {
+        // Not choosing placement -> clear placement status across all institutional records
+        profile.placedCompany = '';
+        profile.placedPackageLPA = 0;
+        profile.placedRole = '';
+        profile.placementMode = '';
+        profile.placementStatus = {
+          isPlaced: false,
+          placementType: 'None',
+          companyName: '',
+          packageCTC: 0,
+          jobRole: '',
+        };
+      }
+      if (!goalLower.includes('higher')) {
+        existingCG.higherStudies = {};
+        existingCP.higherStudiesDetails = {};
+      } else if (updates.higherStudiesDetails) {
+        existingCG.higherStudies = updates.higherStudiesDetails;
+        existingCP.higherStudiesDetails = updates.higherStudiesDetails;
+      }
+
+      if (!goalLower.includes('entrepreneur')) {
+        existingCG.entrepreneurship = {};
+        existingCP.entrepreneurshipDetails = {};
+      } else if (updates.entrepreneurshipDetails) {
+        existingCG.entrepreneurship = updates.entrepreneurshipDetails;
+        existingCP.entrepreneurshipDetails = updates.entrepreneurshipDetails;
+      }
+    } else {
+      if (updates.higherStudiesDetails) {
+        existingCG.higherStudies = updates.higherStudiesDetails;
+        existingCP.higherStudiesDetails = updates.higherStudiesDetails;
+      }
+      if (updates.entrepreneurshipDetails) {
+        existingCG.entrepreneurship = updates.entrepreneurshipDetails;
+        existingCP.entrepreneurshipDetails = updates.entrepreneurshipDetails;
       }
     }
 
+    profile.careerGoal = existingCG;
+    profile.careerPreferences = existingCP;
+
     await profile.save();
 
-    // Also update User isProfileCompleted if completeness >= 75
-    if (profile.profileCompleteness >= 75) {
-      await User.findByIdAndUpdate(req.user._id, { isProfileCompleted: true });
+    if (updates.name && updates.name.trim() && updates.name.trim() !== req.user.name) {
+      await User.findByIdAndUpdate(req.user._id, { name: updates.name.trim() });
     }
+
+    const updatedObj = profile.toObject();
+    updatedObj.careerGoal = existingCG.primaryGoal || 'Undecided';
 
     return res.status(200).json({
       success: true,
       message: 'Profile updated successfully',
       profileCompleteness: profile.profileCompleteness,
-      profile,
+      profile: updatedObj,
     });
   } catch (error) {
     console.error('Error updating student profile:', error);
@@ -317,27 +374,74 @@ router.get('/:id/resume', async (req, res) => {
 router.get('/drives', async (req, res) => {
   try {
     const profile = await getOrCreateProfile(req.user);
-    const studentDept = (profile.department || req.user.department || '').toUpperCase();
+    const primaryGoal = typeof profile.careerGoal === 'object'
+      ? (profile.careerGoal?.primaryGoal || 'Undecided')
+      : (profile.careerGoal || 'Undecided');
+
+    const rawDept = profile.department || req.user.department || '';
+    const deptAliases = getDepartmentAliases(rawDept);
+    const deptAliasesUpper = deptAliases.map((d) => d.toUpperCase());
     const studentCGPA = profile.currentCGPA || 0;
     const standingArrears = profile.standingArrearsCount || 0;
     const historyArrears = profile.historyArrearsCount || 0;
 
-    // Fetch placement policy for post-placement checks
-    const policy = await PlacementPolicy.findOne({}).lean();
+    // Fetch policy and active drives in parallel
+    const [policy, allActiveDrives] = await Promise.all([
+      PlacementPolicy.findOne({}).lean(),
+      DepartmentDrive.find({
+        status: { $in: ['Active', 'active', 'Upcoming', 'upcoming'] },
+      }).sort({ createdAt: -1 }).lean(),
+    ]);
 
-    // Query drives where student's dept is eligible or drive is college_wide
-    const drives = await DepartmentDrive.find({
-      status: 'Active',
-      $or: [
-        { driveScope: 'college_wide' },
-        { department: { $regex: new RegExp(`^${studentDept}$`, 'i') } },
-        { eligibleDepartments: { $in: [studentDept] } },
-      ],
-    }).sort({ createdAt: -1 }).lean();
+    const userIdStr = String(req.user._id || req.user.id || '');
+    const rollKey = (profile.rollNumber || '').trim().toUpperCase();
+
+    // Identify volunteer drives regardless of career goal
+    const volunteerDrives = allActiveDrives
+      .filter((d) =>
+        Array.isArray(d.volunteers) &&
+        d.volunteers.some((v) =>
+          (v.userId && String(v.userId) === userIdStr) ||
+          (v.studentId && String(v.studentId) === userIdStr) ||
+          (v.rollNumber && v.rollNumber.trim().toUpperCase() === rollKey)
+        )
+      )
+      .map((d) => ({
+        _id: d._id,
+        companyName: d.companyName,
+        jobLocation: d.jobLocation,
+        offerType: d.offerType,
+        driveType: d.driveType,
+        rounds: d.rounds || [],
+        optedInCount: (d.optIns || d.optInStudents || []).filter((o) => o.status === 'Opted-In').length,
+      }));
+
+    // Requirement: If career goal is not Placement, drives are NOT visible to this student!
+    if (primaryGoal.toLowerCase() !== 'placement') {
+      return res.status(200).json({
+        success: true,
+        careerGoal: primaryGoal,
+        drivesHiddenByCareerGoal: true,
+        studentCGPA,
+        standingArrears,
+        historyArrears,
+        departmentDrives: [],
+        placementDrives: [],
+        volunteerDrives,
+        policy,
+      });
+    }
+
+    // Filter drives matching student's dept or college_wide
+    const drives = allActiveDrives.filter((d) => {
+      if (d.driveScope === 'college_wide' || d.department === 'All Departments' || !d.isDepartmentSpecific) return true;
+      if (d.department && deptAliasesUpper.includes(d.department.toUpperCase())) return true;
+      const elDepts = (d.eligibleDepartments || d.departmentsEligible || []).map((x) => String(x).toUpperCase());
+      return elDepts.some((x) => deptAliasesUpper.includes(x));
+    });
 
     const departmentDrives = [];
     const placementDrives = [];
-
     const now = new Date();
 
     drives.forEach((d) => {
@@ -370,18 +474,22 @@ router.get('/drives', async (req, res) => {
       }
 
       // Department Check
-      if (d.eligibleDepartments && d.eligibleDepartments.length > 0) {
-        const match = d.eligibleDepartments.some(dept => dept.toUpperCase() === studentDept);
-        if (!match && d.department?.toUpperCase() !== studentDept) {
+      const isCollegeWide = d.driveScope === 'college_wide' || d.department === 'All Departments' || !d.isDepartmentSpecific;
+      const eligibleList = (d.eligibleDepartments || d.departmentsEligible || []).map((x) => String(x).trim().toUpperCase());
+
+      if (!isCollegeWide && eligibleList.length > 0) {
+        const match = eligibleList.some((dept) => deptAliasesUpper.includes(dept));
+        if (!match && (!d.department || !deptAliasesUpper.includes(d.department.toUpperCase()))) {
           isEligible = false;
-          reasons.push(`Drive is not open for ${studentDept} department`);
+          reasons.push(`Drive is not open for ${rawDept} department`);
         }
       }
 
       // Opt-in record for this student
-      const optRecord = (d.optIns || []).find(o =>
-        String(o.studentId) === String(req.user._id) ||
-        (o.rollNumber && o.rollNumber.trim().toUpperCase() === (profile.rollNumber || '').trim().toUpperCase())
+      const optList = d.optIns || d.optInStudents || [];
+      const optRecord = optList.find(o =>
+        (o.studentId && (String(o.studentId) === String(req.user._id) || String(o.studentId) === String(req.user.id))) ||
+        (o.rollNumber && profile.rollNumber && o.rollNumber.trim().toUpperCase() === profile.rollNumber.trim().toUpperCase())
       );
 
       const hasOptedIn = optRecord && optRecord.status === 'Opted-In';
@@ -390,9 +498,16 @@ router.get('/drives', async (req, res) => {
       const isPastDeadline = d.optInDeadline ? new Date(d.optInDeadline) < now : false;
 
       // Evaluation record
-      const evalRecord = (d.roundEvaluations || []).find(e =>
-        String(e.studentId) === String(req.user._id) ||
-        (e.rollNumber && e.rollNumber.trim().toUpperCase() === (profile.rollNumber || '').trim().toUpperCase())
+      const evalList = d.roundEvaluations || [];
+      const evalRecord = evalList.find(e =>
+        (e.studentId && (String(e.studentId) === String(req.user._id) || String(e.studentId) === String(req.user.id))) ||
+        (e.rollNumber && profile.rollNumber && e.rollNumber.trim().toUpperCase() === profile.rollNumber.trim().toUpperCase())
+      );
+
+      const isVolunteer = Array.isArray(d.volunteers) && d.volunteers.some((v) =>
+        (v.userId && String(v.userId) === userIdStr) ||
+        (v.studentId && String(v.studentId) === userIdStr) ||
+        (v.rollNumber && v.rollNumber.trim().toUpperCase() === rollKey)
       );
 
       const driveItem = {
@@ -423,6 +538,7 @@ router.get('/drives', async (req, res) => {
         hasOptedOut,
         isBlockedOrRemoved,
         isPastDeadline,
+        isVolunteer,
         selectedRoles: optRecord?.selectedRoles || [],
         evaluation: evalRecord ? {
           finalStatus: evalRecord.finalStatus,
@@ -433,11 +549,9 @@ router.get('/drives', async (req, res) => {
       };
 
       if (d.driveScope === 'college_wide' || d.driveType === 'On-Campus') {
-        // Placement officer drive
         driveItem.driveType = 'On-Campus';
         placementDrives.push(driveItem);
       } else {
-        // Department coordinator drive
         driveItem.driveType = 'Off-Campus';
         departmentDrives.push(driveItem);
       }
@@ -445,12 +559,14 @@ router.get('/drives', async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      careerGoal: profile.careerGoal,
+      careerGoal: primaryGoal,
+      drivesHiddenByCareerGoal: false,
       studentCGPA,
       standingArrears,
       historyArrears,
       departmentDrives,
       placementDrives,
+      volunteerDrives,
       policy,
     });
   } catch (error) {
@@ -467,11 +583,15 @@ router.post('/drives/:id/opt-in', async (req, res) => {
 
     const profile = await getOrCreateProfile(req.user);
 
-    // Career Goal Check
-    if ((profile.careerGoal || '').toLowerCase() !== 'placement') {
+    // Career Goal Check (handle both object { primaryGoal } and string safely)
+    const primaryGoal = typeof profile.careerGoal === 'object'
+      ? (profile.careerGoal?.primaryGoal || 'Undecided')
+      : (profile.careerGoal || 'Undecided');
+
+    if (primaryGoal.toLowerCase() !== 'placement') {
       return res.status(400).json({
         success: false,
-        message: `Your career goal is set to "${profile.careerGoal}". Only students with "Placement" career goal can opt-in to campus placement drives.`,
+        message: `Your career goal is set to "${primaryGoal}". Only students with "Placement" career goal can opt-in to campus placement drives.`,
       });
     }
 
@@ -511,35 +631,43 @@ router.post('/drives/:id/opt-in', async (req, res) => {
     // Check post-placement policy for college_wide / On-Campus drives
     if (drive.driveScope === 'college_wide' || drive.driveType === 'On-Campus') {
       const policy = await PlacementPolicy.findOne({}).lean();
-      if (policy && policy.maxOffersPerStudent) {
-        const studentOffers = profile.placementOffers || [];
-        if (studentOffers.length >= policy.maxOffersPerStudent) {
-          // Check if dream policy applies
-          const isDreamEligible = policy.allowDreamOffersAfterPlacement &&
-            policy.dreamCompanyMinCTC &&
+      const maxAllowedOffers = policy?.maxOffersAllowed || policy?.maxOffersPerStudent;
+      if (policy && policy.isConfigured && maxAllowedOffers) {
+        const studentOffers = Array.isArray(profile.placementOffers) ? profile.placementOffers : [];
+        if (studentOffers.length >= maxAllowedOffers) {
+          const dreamMin = policy.dreamTierThresholdLpa || policy.dreamCompanyMinCTC || 10;
+          const isDreamEligible = (policy.allowDreamUpgrade || policy.allowDreamOffersAfterPlacement) &&
             (drive.roles || []).some(r => {
-              const num = parseFloat(r.ctc);
-              return num && num >= policy.dreamCompanyMinCTC;
+              const match = String(r.ctc || '').match(/[0-9]+(\.[0-9]+)?/);
+              const num = match ? parseFloat(match[0]) : 0;
+              return num >= dreamMin;
             });
 
           if (!isDreamEligible) {
             return res.status(400).json({
               success: false,
-              message: `You have already secured ${studentOffers.length} placement offer(s). Institution policy restricts further applications unless the offer is a Dream Category (min CTC ₹${policy.dreamCompanyMinCTC} LPA).`,
+              message: `You have already secured ${studentOffers.length} placement offer(s). Institution policy restricts further applications unless the offer is a Dream Category (min CTC ₹${dreamMin} LPA).`,
             });
           }
         }
       }
     }
 
+    if (!Array.isArray(drive.optIns)) {
+      drive.optIns = Array.isArray(drive.optInStudents) ? drive.optInStudents : [];
+    }
+    if (!Array.isArray(drive.roundEvaluations)) {
+      drive.roundEvaluations = [];
+    }
+
     // Check existing opt-in record
-    const existingIndex = (drive.optIns || []).findIndex(o =>
-      String(o.studentId) === String(req.user._id) ||
-      (o.rollNumber && o.rollNumber.trim().toUpperCase() === (profile.rollNumber || '').trim().toUpperCase())
+    const existingIndex = drive.optIns.findIndex(o =>
+      (o.studentId && (String(o.studentId) === String(req.user._id) || String(o.studentId) === String(req.user.id))) ||
+      (o.rollNumber && profile.rollNumber && o.rollNumber.trim().toUpperCase() === profile.rollNumber.trim().toUpperCase())
     );
 
     const recordData = {
-      studentId: req.user._id,
+      studentId: req.user._id || req.user.id,
       rollNumber: profile.rollNumber,
       studentName: profile.name,
       email: profile.email,
@@ -567,11 +695,12 @@ router.post('/drives/:id/opt-in', async (req, res) => {
     } else {
       drive.optIns.push(recordData);
     }
+    drive.optInStudents = drive.optIns;
 
     // Initialize roundEvaluation entry if not present
-    const evalIndex = (drive.roundEvaluations || []).findIndex(e =>
-      String(e.studentId) === String(req.user._id) ||
-      (e.rollNumber && e.rollNumber.trim().toUpperCase() === (profile.rollNumber || '').trim().toUpperCase())
+    const evalIndex = drive.roundEvaluations.findIndex(e =>
+      (e.studentId && (String(e.studentId) === String(req.user._id) || String(e.studentId) === String(req.user.id))) ||
+      (e.rollNumber && profile.rollNumber && e.rollNumber.trim().toUpperCase() === profile.rollNumber.trim().toUpperCase())
     );
 
     if (evalIndex === -1) {
@@ -584,7 +713,7 @@ router.post('/drives/:id/opt-in', async (req, res) => {
       }));
 
       drive.roundEvaluations.push({
-        studentId: req.user._id,
+        studentId: req.user._id || req.user.id,
         rollNumber: profile.rollNumber,
         studentName: profile.name,
         department: profile.department,
@@ -627,9 +756,16 @@ router.post('/drives/:id/opt-out', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Drive not found' });
     }
 
-    const optIndex = (drive.optIns || []).findIndex(o =>
-      String(o.studentId) === String(req.user._id) ||
-      (o.rollNumber && o.rollNumber.trim().toUpperCase() === (profile.rollNumber || '').trim().toUpperCase())
+    if (!Array.isArray(drive.optIns)) {
+      drive.optIns = Array.isArray(drive.optInStudents) ? drive.optInStudents : [];
+    }
+    if (!Array.isArray(drive.roundEvaluations)) {
+      drive.roundEvaluations = [];
+    }
+
+    const optIndex = drive.optIns.findIndex(o =>
+      (o.studentId && (String(o.studentId) === String(req.user._id) || String(o.studentId) === String(req.user.id))) ||
+      (o.rollNumber && profile.rollNumber && o.rollNumber.trim().toUpperCase() === profile.rollNumber.trim().toUpperCase())
     );
 
     if (optIndex === -1) {
@@ -637,11 +773,12 @@ router.post('/drives/:id/opt-out', async (req, res) => {
     }
 
     drive.optIns[optIndex].status = 'Opted-Out';
+    drive.optInStudents = drive.optIns;
 
     // Mark evaluation as Not Placed
-    const evalIndex = (drive.roundEvaluations || []).findIndex(e =>
-      String(e.studentId) === String(req.user._id) ||
-      (e.rollNumber && e.rollNumber.trim().toUpperCase() === (profile.rollNumber || '').trim().toUpperCase())
+    const evalIndex = drive.roundEvaluations.findIndex(e =>
+      (e.studentId && (String(e.studentId) === String(req.user._id) || String(e.studentId) === String(req.user.id))) ||
+      (e.rollNumber && profile.rollNumber && e.rollNumber.trim().toUpperCase() === profile.rollNumber.trim().toUpperCase())
     );
     if (evalIndex > -1) {
       drive.roundEvaluations[evalIndex].finalStatus = 'Not Placed';
@@ -737,6 +874,7 @@ router.post('/unwillingness', async (req, res) => {
     );
 
     const submissionData = {
+      _id: `UNW_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       studentId: req.user._id,
       rollNumber: profile.rollNumber,
       name: profile.name,
@@ -811,6 +949,305 @@ router.post('/unwillingness', async (req, res) => {
 });
 
 // ============================================================================
+// 3B. PLACEMENT & INTERNSHIP OFFER LETTER SUBMISSION (STUDENT END)
+// ============================================================================
+router.get('/offer-letter', async (req, res) => {
+  try {
+    const profile = await getOrCreateProfile(req.user);
+    const primaryGoal = typeof profile.careerGoal === 'object'
+      ? (profile.careerGoal?.primaryGoal || 'Undecided')
+      : (profile.careerGoal || 'Undecided');
+
+    if (primaryGoal.toLowerCase() !== 'placement') {
+      return res.status(200).json({
+        success: true,
+        blockedByCareerGoal: true,
+        hasActiveForm: false,
+        submissions: [],
+      });
+    }
+
+    const form = await PlacementOfferLetterForm.findOne({ isActive: true }).lean();
+    if (!form) {
+      return res.status(200).json({
+        success: true,
+        hasActiveForm: false,
+        message: 'No active offer letter submission form posted at this time.',
+      });
+    }
+
+    const rollKey = (profile.rollNumber || '').trim().toUpperCase();
+    const userIdStr = String(req.user._id || req.user.id || '');
+    const submissions = (form.submissions || []).filter((s) =>
+      (s.studentId && String(s.studentId) === userIdStr) ||
+      (s.rollNumber && s.rollNumber.trim().toUpperCase() === rollKey)
+    );
+
+    const latestSub = submissions[submissions.length - 1] || null;
+
+    // Check if officer marked student as Placed and requested offer letter upload
+    let pendingPlacementOfferPrompt = null;
+    if (profile.placementStatus?.isPlaced) {
+      const hasSubmittedForCompany = submissions.some(
+        (s) => (s.companyName || '').toLowerCase() === (profile.placementStatus.companyName || '').toLowerCase() &&
+               s.status !== 'Awaiting Student Submission' && s.offerLetterUrl
+      );
+      if (profile.placementStatus.awaitingOfferLetter || !hasSubmittedForCompany) {
+        pendingPlacementOfferPrompt = {
+          companyName: profile.placementStatus.companyName || profile.placedCompany || '',
+          role: profile.placementStatus.jobRole || profile.placedRole || '',
+          ctcOrStipend: profile.placementStatus.packageCTC ? `${profile.placementStatus.packageCTC} LPA` : '',
+          offerType: profile.placementStatus.offerType || 'Job Offer',
+          placementType: profile.placementStatus.placementType || 'On-Campus',
+        };
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      hasActiveForm: true,
+      form: {
+        _id: form._id,
+        title: form.title,
+        instructions: form.instructions,
+        sampleDocumentUrl: form.sampleDocumentUrl,
+        deadline: form.deadline,
+        customFields: form.customFields || [],
+      },
+      submissions,
+      submission: latestSub,
+      latestSubmission: latestSub,
+      profilePlacedStatus: profile.placementStatus || null,
+      pendingPlacementOfferPrompt,
+    });
+  } catch (error) {
+    console.error('Error fetching student offer letter form:', error);
+    return res.status(500).json({ success: false, message: 'Failed to retrieve offer letter form', error: error.message });
+  }
+});
+
+router.post('/offer-letter', async (req, res) => {
+  try {
+    const {
+      offerType = 'Job Offer',
+      companyName,
+      jobRole,
+      role,
+      packageCTC = '',
+      ctcOrStipend = '',
+      stipend = '',
+      placementType = 'On-Campus',
+      internshipDuration = '',
+      durationMonths = '',
+      internshipStartDate = '',
+      joiningDate = '',
+      offerLetterUrl = '',
+      remarks = '',
+      customResponses = {},
+      customFieldResponses = {},
+    } = req.body;
+
+    const finalRole = (jobRole || role || '').trim();
+    const finalComp = (companyName || '').trim();
+    const finalPkg = String(packageCTC || ctcOrStipend || '').trim();
+    const finalDuration = String(durationMonths || internshipDuration || '').trim();
+
+    if (!finalComp) {
+      return res.status(400).json({ success: false, message: 'Company name is required.' });
+    }
+    if (!finalRole) {
+      return res.status(400).json({ success: false, message: 'Job role / designation is required.' });
+    }
+
+    const profile = await getOrCreateProfile(req.user);
+    const primaryGoal = typeof profile.careerGoal === 'object'
+      ? (profile.careerGoal?.primaryGoal || 'Undecided')
+      : (profile.careerGoal || 'Undecided');
+
+    if (primaryGoal.toLowerCase() !== 'placement') {
+      return res.status(403).json({
+        success: false,
+        message: 'Offer letter submission is only available for students choosing Placement as their career goal.',
+      });
+    }
+
+    let form = await PlacementOfferLetterForm.findOne({ isActive: true });
+    if (!form) {
+      form = await PlacementOfferLetterForm.create({
+        title: 'Institutional Placement & Internship Offer Letter Collection Form',
+        instructions: 'Submit your official offer letters for On-Campus / Off-Campus Full-Time Job Offers and Internships.',
+        isActive: true,
+        customFields: [],
+        submissions: [],
+      });
+    }
+
+    if (!Array.isArray(form.submissions)) {
+      form.submissions = [];
+    }
+
+    const isDirectFullTime = offerType === 'Job Offer' || offerType === 'Full Time';
+    let computedEndDate = null;
+    const monthsNum = parseInt(finalDuration, 10);
+    const startDt = internshipStartDate || joiningDate;
+    if (!isDirectFullTime && monthsNum > 0 && startDt) {
+      const d = new Date(startDt);
+      if (!isNaN(d.getTime())) {
+        d.setMonth(d.getMonth() + monthsNum);
+        computedEndDate = d.toISOString();
+      }
+    }
+
+    const submissionId = `SUB_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const submissionData = {
+      id: submissionId,
+      submissionId,
+      studentId: req.user._id || req.user.id,
+      rollNumber: profile.rollNumber || req.user.rollNumber,
+      studentName: profile.name || req.user.name,
+      email: profile.email || req.user.email,
+      department: profile.department || req.user.department,
+      section: profile.section || 'A',
+      currentCGPA: profile.currentCGPA || 0,
+      offerType,
+      companyName: finalComp,
+      jobRole: finalRole,
+      role: finalRole,
+      packageCTC: finalPkg,
+      ctcOrStipend: finalPkg,
+      stipend: stipend ? String(stipend).trim() : (!isDirectFullTime ? finalPkg : ''),
+      placementType,
+      internshipDuration: finalDuration,
+      durationMonths: finalDuration,
+      internshipStartDate: startDt || null,
+      internshipEndDate: computedEndDate,
+      conversionStatus: isDirectFullTime ? 'Not Applicable' : 'Pending',
+      fteConversionDetails: null,
+      postInternshipOutcome: null,
+      joiningDate: joiningDate || null,
+      offerLetterUrl: offerLetterUrl ? String(offerLetterUrl).trim() : '',
+      remarks: remarks ? String(remarks).trim() : '',
+      customResponses: Object.keys(customFieldResponses).length > 0 ? customFieldResponses : customResponses,
+      customFieldResponses: Object.keys(customFieldResponses).length > 0 ? customFieldResponses : customResponses,
+      status: 'Pending Verification',
+      verificationStatus: 'Pending',
+      submittedAt: new Date(),
+    };
+
+    form.submissions.push(submissionData);
+    await form.save();
+
+    // Clear awaitingOfferLetter prompt flag if present on profile
+    if (profile.placementStatus?.awaitingOfferLetter) {
+      profile.placementStatus = {
+        ...profile.placementStatus,
+        awaitingOfferLetter: false,
+      };
+      await profile.save();
+    }
+
+    await logSystemEvent({
+      performedBy: req.user,
+      action: 'SUBMIT_OFFER_LETTER',
+      message: `${req.user.name} (${profile.rollNumber}) submitted ${offerType} offer letter for ${finalComp} (${finalRole}).`,
+    });
+
+    await createNotification({
+      recipientId: req.user._id || req.user.id,
+      title: 'Offer Letter Submitted',
+      message: `Your offer letter for ${finalComp} (${finalRole}) has been submitted and is pending verification by the Placement Cell.`,
+      type: 'drive',
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Offer letter submitted successfully! It has been routed to the Placement Cell for verification.',
+      submission: submissionData,
+    });
+  } catch (error) {
+    console.error('Error submitting offer letter:', error);
+    return res.status(500).json({ success: false, message: 'Failed to submit offer letter', error: error.message });
+  }
+});
+
+// Post-Internship Conversion & Next Step Tracking Endpoint
+router.put('/offer-letter/:submissionId/conversion', async (req, res) => {
+  try {
+    const { submissionId } = req.params;
+    const {
+      conversionStatus, // 'Converted' | 'Not Converted'
+      fteRole = '',
+      fteCtc = '',
+      fteJoiningDate = '',
+      fteOfferLetterUrl = '',
+      currentActivity = '', // 'Certifications for Upskilling' | 'Different Company Job' | 'Career Break' | 'Higher Studies' | 'Government Exam Prep / Join'
+      postInternshipDetails = {},
+    } = req.body;
+
+    if (!['Converted', 'Not Converted'].includes(conversionStatus)) {
+      return res.status(400).json({ success: false, message: 'conversionStatus must be Converted or Not Converted.' });
+    }
+
+    const form = await PlacementOfferLetterForm.findOne({ isActive: true });
+    if (!form) {
+      return res.status(404).json({ success: false, message: 'Offer letter form not found.' });
+    }
+
+    const subIndex = (form.submissions || []).findIndex(
+      (s) => String(s.id || s.submissionId || s._id) === String(submissionId)
+    );
+    if (subIndex === -1) {
+      return res.status(404).json({ success: false, message: 'Submission record not found.' });
+    }
+
+    const sub = form.submissions[subIndex];
+    sub.conversionStatus = conversionStatus;
+    sub.conversionUpdatedAt = new Date();
+
+    if (conversionStatus === 'Converted') {
+      sub.fteConversionDetails = {
+        fteRole: fteRole.trim(),
+        fteCtc: fteCtc.trim(),
+        fteJoiningDate: fteJoiningDate || null,
+        fteOfferLetterUrl: fteOfferLetterUrl.trim(),
+      };
+      sub.offerLetterUrl = fteOfferLetterUrl.trim() || sub.offerLetterUrl;
+      sub.offerType = 'Both';
+      sub.jobRole = fteRole.trim() || sub.jobRole;
+      sub.packageCTC = fteCtc.trim() || sub.packageCTC;
+      sub.status = 'Pending Verification';
+      sub.verificationStatus = 'Pending';
+    } else {
+      sub.postInternshipOutcome = {
+        currentActivity,
+        details: postInternshipDetails,
+        recordedAt: new Date(),
+      };
+    }
+
+    form.submissions[subIndex] = sub;
+    await form.save();
+
+    await logSystemEvent({
+      performedBy: req.user,
+      action: 'INTERNSHIP_CONVERSION_UPDATE',
+      message: `${req.user.name} updated internship conversion for ${sub.companyName}: ${conversionStatus}${conversionStatus === 'Not Converted' ? ` (${currentActivity})` : ''}`,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: conversionStatus === 'Converted'
+        ? 'Full-Time Conversion Offer Letter submitted for verification!'
+        : `Post-internship status (${currentActivity}) recorded successfully.`,
+      submission: sub,
+    });
+  } catch (error) {
+    console.error('Error updating conversion status:', error);
+    return res.status(500).json({ success: false, message: 'Failed to update conversion status', error: error.message });
+  }
+});
+
+// ============================================================================
 // 4. CENTRALIZED COMMUNICATION CHANNELS FOR STUDENTS
 // ============================================================================
 router.get('/communication/messages', async (req, res) => {
@@ -818,7 +1255,8 @@ router.get('/communication/messages', async (req, res) => {
     const profile = await getOrCreateProfile(req.user);
     const { channel = 'all', search = '' } = req.query;
 
-    const studentDept = (profile.department || req.user.department || '').toUpperCase();
+    const rawDept = profile.department || req.user.department || '';
+    const deptAliases = getDepartmentAliases(rawDept);
     const query = {};
 
     // Channel filter
@@ -834,8 +1272,8 @@ router.get('/communication/messages', async (req, res) => {
     // 5. General Channel: all
     query.$or = [
       { channel: { $in: ['placement_announcements', 'placement_queries', 'general_channel', 'general'] } },
-      { channel: 'department_channel', department: { $regex: new RegExp(`^${studentDept}$`, 'i') } },
-      { channel: 'mentorship_channel', targetGroup: { $in: ['all', 'mentees'] }, department: { $regex: new RegExp(`^${studentDept}$`, 'i') } },
+      { channel: 'department_channel', department: { $in: deptAliases } },
+      { channel: 'mentorship_channel', targetGroup: { $in: ['all', 'mentees'] }, department: { $in: deptAliases } },
     ];
 
     if (search && search.trim()) {

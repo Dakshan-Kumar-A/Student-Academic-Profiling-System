@@ -6,6 +6,12 @@ const CommunicationMessage = require('../models/CommunicationMessage');
 const { protect, authorize } = require('../middleware/auth');
 const { logSystemEvent } = require('../utils/logger');
 const { createNotification, createBulkNotifications } = require('../services/notificationService');
+const {
+  DEPARTMENT_ALIASES,
+  getCanonicalDepartment,
+  getDepartmentAliases,
+  buildDepartmentFilter,
+} = require('../utils/departments');
 
 const router = express.Router();
 
@@ -30,163 +36,127 @@ router.get('/analytics', async (req, res) => {
     const scope = req.query.scope === 'department' ? 'department' : 'mentees';
     const andClauses = [];
 
-    if (dept && dept !== 'all') {
-      andClauses.push({
-        $or: [
-          { department: { $regex: new RegExp(`^${dept}$`, 'i') } },
-          { department: dept },
-        ],
-      });
-    }
-
-    // Base scope filter
-    if (scope === 'mentees') {
-      andClauses.push({ mentorId: req.user._id });
-    }
-
-    // Search
-    if (req.query.search && req.query.search.trim() !== '') {
-      const q = req.query.search.trim();
-      andClauses.push({
-        $or: [
-          { name: { $regex: q, $options: 'i' } },
-          { rollNumber: { $regex: q, $options: 'i' } },
-          { email: { $regex: q, $options: 'i' } },
-        ],
-      });
-    }
-
-    // Section, Category, Batch
-    if (req.query.section && req.query.section !== 'all') {
-      andClauses.push({ section: req.query.section });
-    }
-    if (req.query.studentCategory && req.query.studentCategory !== 'all') {
-      andClauses.push({ studentCategory: req.query.studentCategory });
-    }
-    if (req.query.batch && req.query.batch !== 'all') {
-      andClauses.push({ batch: req.query.batch });
-    }
-
-    // Career Goal and conditional sub-filters
-    if (req.query.careerGoal && req.query.careerGoal !== 'all') {
-      andClauses.push({ 'careerGoal.primaryGoal': req.query.careerGoal });
-
-      if (req.query.careerGoal === 'Placement') {
-        if (req.query.isPlaced !== undefined && req.query.isPlaced !== '' && req.query.isPlaced !== 'all') {
-          andClauses.push({ 'placementStatus.isPlaced': req.query.isPlaced === 'true' });
-        }
-        if (req.query.placementType && req.query.placementType !== 'all') {
-          andClauses.push({ 'placementStatus.placementType': req.query.placementType });
-        }
-        if (req.query.domainInterest && req.query.domainInterest !== 'all') {
-          andClauses.push({ 'technicalProfile.domainInterest': { $regex: req.query.domainInterest, $options: 'i' } });
-        }
-      } else if (req.query.careerGoal === 'Higher Studies') {
-        if (req.query.studyLocation && req.query.studyLocation !== 'all') {
-          andClauses.push({ 'careerGoal.higherStudies.studyLocation': req.query.studyLocation });
-        }
-      } else if (req.query.careerGoal === 'Entrepreneurship') {
-        if (req.query.startupStage && req.query.startupStage !== 'all') {
-          andClauses.push({ 'careerGoal.entrepreneurship.currentStage': req.query.startupStage });
-        }
+    if (scope === 'department') {
+      if (dept && dept !== 'all') {
+        const deptClause = buildDepartmentFilter(dept);
+        if (deptClause) andClauses.push(deptClause);
       }
+    } else {
+      // Default scope: mentees assigned to this mentor
+      const mentorUserId = req.user.id || req.user._id;
+      andClauses.push({ mentorId: String(mentorUserId) });
     }
 
-    // Arrear Status: Standing vs History Arrears
-    const { arrearFilter, hasArrears, arrearCount, arrearStatusType } = req.query;
-    const effectiveArrearFilter = arrearFilter || (hasArrears === 'yes' ? 'standing' : hasArrears === 'no' ? 'none' : 'all');
-
-    if (effectiveArrearFilter === 'none') {
-      andClauses.push({
-        $and: [
-          {
-            $or: [
-              { standingArrearsCount: 0 },
-              { standingArrearsCount: { $exists: false } },
-              { standingArrearsCount: null },
-            ],
-          },
-          {
-            $or: [
-              { arrears: { $size: 0 } },
-              { arrears: { $exists: false } },
-              { arrears: null },
-              { historyArrearsCount: 0 },
-              { historyArrearsCount: { $exists: false } },
-              { historyArrearsCount: null },
-            ],
-          },
-        ],
-      });
-    } else if (effectiveArrearFilter === 'standing') {
-      let countQuery = { $gt: 0 };
-      if (arrearCount && arrearCount !== 'all') {
-        if (arrearCount === '3+') countQuery = { $gte: 3 };
-        else countQuery = Number(arrearCount);
-      }
-      andClauses.push({ standingArrearsCount: countQuery });
-
-      if (arrearStatusType === 'cleared') {
-        andClauses.push({ 'arrears.currentStatus': 'Cleared' });
-      } else if (arrearStatusType === 'standing') {
-        andClauses.push({ 'arrears.currentStatus': 'Pending' });
-      }
-    } else if (effectiveArrearFilter === 'history') {
-      andClauses.push({
-        $or: [
-          { standingArrearsCount: { $gt: 0 } },
-          { historyArrearsCount: { $gt: 0 } },
-          { arrears: { $exists: true, $not: { $size: 0 } } },
-        ],
-      });
-
-      if (arrearStatusType === 'cleared') {
-        andClauses.push({
-          $or: [
-            { standingArrearsCount: 0 },
-            { standingArrearsCount: { $exists: false } },
-            { standingArrearsCount: null },
-          ],
-        });
-        andClauses.push({ 'arrears.currentStatus': 'Cleared' });
-      } else if (arrearStatusType === 'standing') {
-        andClauses.push({ standingArrearsCount: { $gt: 0 } });
-      }
-
-      if (arrearCount && arrearCount !== 'all') {
-        if (arrearStatusType === 'cleared') {
-          andClauses.push({ clearedArrearsCount: arrearCount === '3+' ? { $gte: 3 } : Number(arrearCount) });
-        } else {
-          andClauses.push({
-            $or: [
-              { standingArrearsCount: arrearCount === '3+' ? { $gte: 3 } : Number(arrearCount) },
-              { historyArrearsCount: arrearCount === '3+' ? { $gte: 3 } : Number(arrearCount) },
-            ],
-          });
-        }
-      }
-    }
-
-    // CGPA Range and Brackets
-    if (req.query.cgpaMin || req.query.cgpaMax) {
-      const cgpaRange = {};
-      if (req.query.cgpaMin) cgpaRange.$gte = Number(req.query.cgpaMin);
-      if (req.query.cgpaMax) cgpaRange.$lte = Number(req.query.cgpaMax);
-      andClauses.push({ currentCGPA: cgpaRange });
-    }
-    if (req.query.cgpaBracket && req.query.cgpaBracket !== 'all') {
-      if (req.query.cgpaBracket === '9+') andClauses.push({ currentCGPA: { $gte: 9.0 } });
-      else if (req.query.cgpaBracket === '8-9') andClauses.push({ currentCGPA: { $gte: 8.0, $lt: 9.0 } });
-      else if (req.query.cgpaBracket === '7-8') andClauses.push({ currentCGPA: { $gte: 7.0, $lt: 8.0 } });
-      else if (req.query.cgpaBracket === '6-7') andClauses.push({ currentCGPA: { $gte: 6.0, $lt: 7.0 } });
-      else if (req.query.cgpaBracket === '<6') andClauses.push({ currentCGPA: { $lt: 6.0 } });
-    }
-
-    const filter = andClauses.length > 0 ? { $and: andClauses } : {};
-
-    const profiles = await StudentProfile.find(filter)
+    const rawProfiles = await StudentProfile.find(andClauses.length > 0 ? { $and: andClauses } : {})
       .populate('mentorId', 'name email')
       .lean();
+
+    const {
+      search,
+      section,
+      studentCategory,
+      batch,
+      careerGoal,
+      isPlaced,
+      placementType,
+      domainInterest,
+      studyLocation,
+      startupStage,
+      arrearFilter,
+      hasArrears,
+      arrearCount,
+      arrearStatusType,
+      cgpaMin,
+      cgpaMax,
+      cgpaBracket,
+    } = req.query;
+
+    const effectiveArrearFilter = arrearFilter || (hasArrears === 'yes' ? 'standing' : hasArrears === 'no' ? 'none' : 'all');
+
+    const profiles = rawProfiles.filter((p) => {
+      if (search && search.trim()) {
+        const q = search.trim().toLowerCase();
+        const match =
+          (p.name || '').toLowerCase().includes(q) ||
+          (p.rollNumber || '').toLowerCase().includes(q) ||
+          (p.email || '').toLowerCase().includes(q);
+        if (!match) return false;
+      }
+
+      if (section && section !== 'all' && (p.section || 'A') !== section) return false;
+      if (studentCategory && studentCategory !== 'all' && (p.studentCategory || 'Day Scholar') !== studentCategory) return false;
+      if (batch && batch !== 'all' && p.batch !== batch) return false;
+
+      const pGoal = typeof p.careerGoal === 'object' ? (p.careerGoal?.primaryGoal || 'Undecided') : (p.careerGoal || 'Undecided');
+      if (careerGoal && careerGoal !== 'all') {
+        if (pGoal !== careerGoal) return false;
+        if (careerGoal === 'Placement') {
+          if (isPlaced !== undefined && isPlaced !== '' && isPlaced !== 'all') {
+            const wantPlaced = isPlaced === 'true' || isPlaced === true;
+            if (Boolean(p.placementStatus?.isPlaced) !== wantPlaced) return false;
+          }
+          if (placementType && placementType !== 'all') {
+            if ((p.placementStatus?.placementType || '') !== placementType) return false;
+          }
+          if (domainInterest && domainInterest !== 'all') {
+            const dom = (p.technicalProfile?.domainInterest || '').toLowerCase();
+            if (!dom.includes(domainInterest.toLowerCase())) return false;
+          }
+        } else if (careerGoal === 'Higher Studies') {
+          if (studyLocation && studyLocation !== 'all') {
+            if ((p.careerGoal?.higherStudies?.studyLocation || '') !== studyLocation) return false;
+          }
+        } else if (careerGoal === 'Entrepreneurship') {
+          if (startupStage && startupStage !== 'all') {
+            if ((p.careerGoal?.entrepreneurship?.currentStage || '') !== startupStage) return false;
+          }
+        }
+      }
+
+      const arrList = Array.isArray(p.arrears) ? p.arrears : [];
+      const pendingFromArr = arrList.filter((a) => a.currentStatus !== 'Cleared').length;
+      const clearedFromArr = arrList.filter((a) => a.currentStatus === 'Cleared').length;
+      const standingCount = Math.max(Number(p.standingArrearsCount) || 0, pendingFromArr);
+      const clearedCount = Math.max(Number(p.clearedArrearsCount) || 0, clearedFromArr);
+      const historyCount = Math.max(Number(p.historyArrearsCount) || 0, arrList.length, standingCount + clearedCount);
+
+      if (effectiveArrearFilter === 'none') {
+        if (standingCount > 0 || historyCount > 0) return false;
+      } else if (effectiveArrearFilter === 'standing') {
+        if (standingCount === 0) return false;
+        if (arrearStatusType === 'cleared' && clearedCount === 0) return false;
+        if (arrearCount && arrearCount !== 'all') {
+          if (arrearCount === '3+' && standingCount < 3) return false;
+          else if (arrearCount !== '3+' && standingCount !== Number(arrearCount)) return false;
+        }
+      } else if (effectiveArrearFilter === 'history') {
+        if (historyCount === 0 && standingCount === 0) return false;
+        if (arrearStatusType === 'cleared') {
+          if (standingCount > 0 || clearedCount === 0) return false;
+        } else if (arrearStatusType === 'standing') {
+          if (standingCount === 0) return false;
+        }
+        if (arrearCount && arrearCount !== 'all') {
+          const metricCount = arrearStatusType === 'cleared' ? clearedCount : arrearStatusType === 'standing' ? standingCount : historyCount;
+          if (arrearCount === '3+' && metricCount < 3) return false;
+          else if (arrearCount !== '3+' && metricCount !== Number(arrearCount)) return false;
+        }
+      }
+
+      const cgpa = Number(p.currentCGPA) || 0;
+      if (cgpaMin && cgpa < Number(cgpaMin)) return false;
+      if (cgpaMax && cgpa > Number(cgpaMax)) return false;
+
+      if (cgpaBracket && cgpaBracket !== 'all') {
+        if (cgpaBracket === '9+' && cgpa < 9.0) return false;
+        else if (cgpaBracket === '8-9' && (cgpa < 8.0 || cgpa >= 9.0)) return false;
+        else if (cgpaBracket === '7-8' && (cgpa < 7.0 || cgpa >= 8.0)) return false;
+        else if (cgpaBracket === '6-7' && (cgpa < 6.0 || cgpa >= 7.0)) return false;
+        else if (cgpaBracket === '<6' && cgpa >= 6.0) return false;
+      }
+
+      return true;
+    });
 
     const totalStudents = profiles.length;
 
@@ -561,9 +531,9 @@ router.get('/students', async (req, res) => {
     const dept = getMentorDept(req);
     const { page = 1, limit = 25, search = '', section, studentCategory } = req.query;
 
+    const mentorUserId = req.user.id || req.user._id;
     const query = {
-      department: dept,
-      mentorId: req.user._id,
+      mentorId: String(mentorUserId),
     };
 
     if (search.trim() !== '') {
@@ -706,9 +676,9 @@ router.post('/export-excel', async (req, res) => {
     const dept = getMentorDept(req);
     const { chosenFields = [], filters = {} } = req.body;
 
+    const mentorUserId = req.user.id || req.user._id;
     const query = {
-      department: dept,
-      mentorId: req.user._id,
+      mentorId: String(mentorUserId),
     };
 
     if (filters.search && filters.search.trim() !== '') {
@@ -746,19 +716,21 @@ router.post('/export-excel', async (req, res) => {
 router.get('/communication/recipients', async (req, res) => {
   try {
     const dept = getMentorDept(req);
+    const mentorUserId = req.user.id || req.user._id;
 
     // 1. Students under this mentor
     const mentees = await User.find({
       role: 'student',
-      department: dept,
-      mentorId: req.user._id,
+      mentorId: String(mentorUserId),
     }).select('name email role rollNumber').sort({ rollNumber: 1, name: 1 });
 
     // 2. Department coordinators in this department
-    const coordinators = await User.find({
-      role: 'department_coordinator',
-      department: dept,
-    }).select('name email role department').sort({ name: 1 });
+    const deptClause = buildDepartmentFilter(dept);
+    const coordFilter = { role: 'department_coordinator' };
+    if (deptClause && deptClause.department) coordFilter.department = deptClause.department;
+    const coordinators = await User.find(coordFilter)
+      .select('name email role department')
+      .sort({ name: 1 });
 
     return res.status(200).json({
       success: true,

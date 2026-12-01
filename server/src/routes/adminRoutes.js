@@ -10,7 +10,8 @@ const DynamicField = require('../models/DynamicField');
 const { protect, authorize } = require('../middleware/auth');
 const { generateTempPassword, sendTempPasswordEmail } = require('../utils/mailer');
 const { logSystemEvent } = require('../utils/logger');
-const { createNotification } = require('../services/notificationService');
+const { createNotification, createBulkNotifications } = require('../services/notificationService');
+const prisma = require('../prisma');
 
 // Setup multer memory storage for excel file parsing
 const upload = multer({
@@ -37,110 +38,136 @@ router.use(authorize('admin'));
 // ==========================================
 // 1. STATS / DASHBOARD OVERVIEW (WITH CHARTS & FILTERS)
 // ==========================================
+const {
+  DEPARTMENT_ALIASES,
+  getCanonicalDepartment,
+  buildDepartmentFilter,
+} = require('../utils/departments');
+
 router.get('/stats', async (req, res) => {
   try {
     const { department, startDate, endDate } = req.query;
 
-    const userBaseFilter = {};
-    if (department && department !== 'all') {
-      userBaseFilter.department = department;
-    }
+    const userWhere = {};
+    const deptAliases = department && department !== 'all'
+      ? department.split(',').map((d) => d.trim()).filter(Boolean)
+      : [];
 
-    // Role-specific counts with department filter
-    const totalOfficers = await User.countDocuments({ ...userBaseFilter, role: 'placement_officer' });
-    const totalCoordinators = await User.countDocuments({ ...userBaseFilter, role: 'department_coordinator' });
-    const totalMentors = await User.countDocuments({ ...userBaseFilter, role: 'mentor' });
-    const totalStudents = await User.countDocuments({ ...userBaseFilter, role: 'student' });
-    const totalAdmins = await User.countDocuments({ role: 'admin' });
-    const totalUsers = await User.countDocuments(userBaseFilter);
-
-    const activeUsers = await User.countDocuments({ ...userBaseFilter, status: 'active' });
-    const inactiveUsers = await User.countDocuments({ ...userBaseFilter, status: 'inactive' });
-    const pendingFirstLogins = await User.countDocuments({
-      ...userBaseFilter,
-      mustChangePassword: true,
-    });
-
-    // Time-based system log filtering
-    const logTimeFilter = {};
-    if (startDate || endDate) {
-      logTimeFilter.timestamp = {};
-      if (startDate) logTimeFilter.timestamp.$gte = new Date(startDate);
-      if (endDate) {
-        const end = new Date(endDate);
-        end.setHours(23, 59, 59, 999);
-        logTimeFilter.timestamp.$lte = end;
-      }
-    }
-
-    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const recentErrors = await SystemLog.countDocuments({
-      isError: true,
-      timestamp: { $gte: twentyFourHoursAgo },
-    });
-
-    const totalLogs = await SystemLog.countDocuments(logTimeFilter);
-
-    // Department Breakdown for Bar Graphs
-    const knownDepts = ['CSE', 'ECE', 'MECH', 'EEE', 'IT', 'CIVIL', 'Placement Cell'];
-    const deptAgg = await User.aggregate([
-      { $match: { department: { $ne: '' } } },
-      {
-        $group: {
-          _id: '$department',
-          studentsCount: {
-            $sum: { $cond: [{ $eq: ['$role', 'student'] }, 1, 0] },
-          },
-          staffCount: {
-            $sum: { $cond: [{ $in: ['$role', ['department_coordinator', 'mentor', 'placement_officer']] }, 1, 0] },
-          },
-          total: { $sum: 1 },
-        },
-      },
-      { $sort: { total: -1 } },
-    ]);
-
-    // Ensure all standard departments are included in output
-    const deptMap = {};
-    deptAgg.forEach((d) => {
-      deptMap[d._id] = d;
-    });
-    knownDepts.forEach((dName) => {
-      if (!deptMap[dName]) {
-        deptMap[dName] = { _id: dName, studentsCount: 0, staffCount: 0, total: 0 };
-      }
-    });
-    const departmentBreakdown = Object.values(deptMap);
-
-    // 7-day Activity Trend for Line/Bar charts
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
     sevenDaysAgo.setHours(0, 0, 0, 0);
 
-    const trendAgg = await SystemLog.aggregate([
-      { $match: { timestamp: { $gte: sevenDaysAgo } } },
-      {
-        $group: {
-          _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp' } },
-          totalEvents: { $sum: 1 },
-          errorEvents: { $sum: { $cond: ['$isError', 1, 0] } },
-        },
-      },
-      { $sort: { _id: 1 } },
+    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+    const logWhere = {};
+    if (startDate || endDate) {
+      logWhere.createdAt = {};
+      if (startDate) logWhere.createdAt.gte = new Date(startDate);
+      if (endDate) {
+        const end = new Date(endDate);
+        end.setHours(23, 59, 59, 999);
+        logWhere.createdAt.lte = end;
+      }
+    }
+
+    const [allUsers, recentLogs, totalLogs, recentErrors] = await Promise.all([
+      prisma.user.findMany({
+        select: { role: true, status: true, department: true, mustChangePassword: true },
+      }),
+      prisma.systemLog.findMany({
+        where: { createdAt: { gte: sevenDaysAgo } },
+        select: { createdAt: true, level: true, details: true },
+      }),
+      prisma.systemLog.count({ where: logWhere }),
+      prisma.systemLog.count({ where: { level: 'error', createdAt: { gte: twentyFourHoursAgo } } }),
     ]);
 
-    // Fill missing dates in trend
+    const normalizeDeptKey = (d) => {
+      if (!d) return 'Other';
+      if (/computer|cse/i.test(d)) return 'CSE';
+      if (/information|it/i.test(d)) return 'IT';
+      if (/electronics.*comm|ece/i.test(d)) return 'ECE';
+      if (/electrical|eee/i.test(d)) return 'EEE';
+      if (/mech/i.test(d)) return 'MECH';
+      if (/civil/i.test(d)) return 'CIVIL';
+      if (/ai.*ds|aids|artificial/i.test(d)) return 'AIDS';
+      if (/placement/i.test(d)) return 'Placement Cell';
+      return d;
+    };
+
+    const filteredUsers = deptAliases.length > 0
+      ? allUsers.filter((u) => {
+          const uDept = normalizeDeptKey(u.department).toUpperCase();
+          return deptAliases.some((d) => normalizeDeptKey(d).toUpperCase() === uDept || (u.department || '').toUpperCase() === d.toUpperCase());
+        })
+      : allUsers;
+
+    let totalOfficers = 0;
+    let totalCoordinators = 0;
+    let totalMentors = 0;
+    let totalStudents = 0;
+    let totalAdmins = 0;
+    let activeUsers = 0;
+    let inactiveUsers = 0;
+    let pendingFirstLogins = 0;
+
+    filteredUsers.forEach((u) => {
+      if (u.role === 'placement_officer') totalOfficers++;
+      else if (u.role === 'department_coordinator') totalCoordinators++;
+      else if (u.role === 'mentor') totalMentors++;
+      else if (u.role === 'student') totalStudents++;
+      else if (u.role === 'admin') totalAdmins++;
+
+      if (u.status === 'active') activeUsers++;
+      else if (u.status === 'inactive') inactiveUsers++;
+
+      if (u.mustChangePassword) pendingFirstLogins++;
+    });
+
+    if (deptAliases.length > 0) {
+      totalAdmins = allUsers.filter((u) => u.role === 'admin').length;
+    }
+
+    const totalUsers = filteredUsers.length;
+
+    const knownDepts = ['CSE', 'ECE', 'MECH', 'EEE', 'IT', 'CIVIL', 'Placement Cell'];
+    const deptMap = {};
+    knownDepts.forEach((dName) => {
+      deptMap[dName] = { _id: dName, studentsCount: 0, staffCount: 0, total: 0 };
+    });
+
+    allUsers.forEach((u) => {
+      if (!u.department) return;
+      const dKey = normalizeDeptKey(u.department);
+      if (!deptMap[dKey]) {
+        deptMap[dKey] = { _id: dKey, studentsCount: 0, staffCount: 0, total: 0 };
+      }
+      if (u.role === 'student') deptMap[dKey].studentsCount++;
+      else if (['department_coordinator', 'mentor', 'placement_officer'].includes(u.role)) deptMap[dKey].staffCount++;
+      deptMap[dKey].total++;
+    });
+
+    const departmentBreakdown = Object.values(deptMap);
+
+    const countsByDate = {};
+    recentLogs.forEach((l) => {
+      const dKey = l.createdAt.toISOString().split('T')[0];
+      if (!countsByDate[dKey]) countsByDate[dKey] = { total: 0, errors: 0 };
+      countsByDate[dKey].total++;
+      if (l.level === 'error' || (l.details && l.details.isError)) countsByDate[dKey].errors++;
+    });
+
     const activityTrend = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const dateKey = d.toISOString().split('T')[0];
-      const found = trendAgg.find((t) => t._id === dateKey);
+      const found = countsByDate[dateKey];
       activityTrend.push({
         date: dateKey,
         label: d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }),
-        totalEvents: found ? found.totalEvents : 0,
-        errorEvents: found ? found.errorEvents : 0,
+        totalEvents: found ? found.total : 0,
+        errorEvents: found ? found.errors : 0,
       });
     }
 
@@ -183,13 +210,18 @@ router.get('/stats', async (req, res) => {
 router.get('/users', async (req, res) => {
   try {
     const { role, department, search, status } = req.query;
-    const query = { role: { $in: ['placement_officer', 'department_coordinator'] } };
+    const query = { role: { $in: ['placement_officer', 'department_coordinator', 'mentor'] } };
 
-    if (role && ['placement_officer', 'department_coordinator', 'student'].includes(role)) {
+    if (role && ['placement_officer', 'department_coordinator', 'mentor', 'student'].includes(role)) {
       query.role = role;
     }
-    if (department) {
-      query.department = department;
+    const deptClause = buildDepartmentFilter(department);
+    if (deptClause) {
+      if (deptClause.department) {
+        query.department = deptClause.department;
+      } else if (deptClause.$or) {
+        query.$and = (query.$and || []).concat([{ $or: deptClause.$or }]);
+      }
     }
     if (status) {
       query.status = status;
@@ -217,7 +249,7 @@ router.get('/users', async (req, res) => {
 });
 
 // @route   POST /api/admin/users
-// @desc    Add placement officer or department coordinator & send 24-hr single-use temp password
+// @desc    Add placement officer, department coordinator, or faculty mentor & send 24-hr single-use temp password
 router.post('/users', async (req, res) => {
   const { name, email, role, department } = req.body;
 
@@ -228,10 +260,10 @@ router.post('/users', async (req, res) => {
     });
   }
 
-  if (!['placement_officer', 'department_coordinator'].includes(role)) {
+  if (!['placement_officer', 'department_coordinator', 'mentor'].includes(role)) {
     return res.status(400).json({
       success: false,
-      message: 'Role must be either "placement_officer" or "department_coordinator".',
+      message: 'Role must be "placement_officer", "department_coordinator", or "mentor".',
     });
   }
 
@@ -263,7 +295,7 @@ router.post('/users', async (req, res) => {
       email: normalizedEmail,
       password: hashedPassword, // will be replaced once user creates permanent password
       role,
-      department: department ? department.trim() : '',
+      department: department ? getCanonicalDepartment(department) : '',
       status: 'active',
       mustChangePassword: true,
       tempPassword: {
@@ -303,7 +335,7 @@ router.post('/users', async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: `${role === 'placement_officer' ? 'Placement Officer' : 'Department Coordinator'} created successfully. Invitation email sent.`,
+      message: `${role === 'mentor' ? 'Faculty Mentor' : role === 'placement_officer' ? 'Placement Officer' : 'Department Coordinator'} created successfully. Invitation email sent.`,
       user: {
         id: user._id,
         name: user.name,
@@ -352,8 +384,8 @@ router.put('/users/:id', async (req, res) => {
     }
 
     if (name) user.name = name.trim();
-    if (department !== undefined) user.department = department.trim();
-    if (role && ['placement_officer', 'department_coordinator', 'student'].includes(role)) {
+    if (department !== undefined) user.department = getCanonicalDepartment(department);
+    if (role && ['placement_officer', 'department_coordinator', 'mentor', 'student'].includes(role)) {
       user.role = role;
     }
     if (status && ['active', 'inactive'].includes(status)) {
@@ -747,17 +779,26 @@ router.get('/logs', async (req, res) => {
     const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10)));
     const skip = (pageNum - 1) * limitNum;
 
-    const [logs, totalCount] = await Promise.all([
+    const [rawLogs, totalCount, errorCount] = await Promise.all([
       SystemLog.find(query)
         .sort({ timestamp: -1 })
         .skip(skip)
         .limit(limitNum)
         .lean(),
       SystemLog.countDocuments(query),
+      SystemLog.countDocuments({ ...query, isError: true }),
     ]);
 
-    // Quick stats breakdown for the filtered query
-    const errorCount = await SystemLog.countDocuments({ ...query, isError: true });
+    const logs = (rawLogs || []).map((l) => ({
+      ...l,
+      _id: l.id || l._id,
+      timestamp: l.createdAt || l.timestamp,
+      message: l.message || l.details?.message || l.action || 'System event',
+      isError: l.isError ?? (l.level === 'error' || l.details?.isError === true),
+      performedBy: l.performedBy || l.details?.performedBy || { name: 'System', role: 'system' },
+      targetUser: l.targetUser || l.details?.targetUser || {},
+      errorDetails: l.errorDetails || l.details?.error || {},
+    }));
 
     return res.status(200).json({
       success: true,
@@ -880,18 +921,14 @@ router.post('/templates', async (req, res) => {
 
     await field.save();
 
-    // Broadcast in-app notification to students & coordinators
+    // Broadcast in-app notification to students & coordinators via fast bulk insert
     const recipients = await User.find({ role: { $in: ['student', 'department_coordinator', 'mentor'] } }).select('_id');
-    for (const u of recipients) {
-      await createNotification({
-        recipientId: u._id,
-        senderUser: req.user,
-        type: 'announcement',
-        title: `Profile Template Updated: New Detail '${field.fieldName}' Added`,
-        message: `An administrator has added '${field.fieldName}' to the student profiling template.${field.isRequired ? ' This detail is required.' : ''}`,
-        relatedId: field._id,
-      });
-    }
+    await createBulkNotifications({
+      recipientIds: recipients.map((u) => u._id || u.id).filter(Boolean),
+      type: 'announcement',
+      title: `Profile Template Updated: New Detail '${field.fieldName}' Added`,
+      message: `An administrator has added '${field.fieldName}' to the student profiling template.${field.isRequired ? ' This detail is required.' : ''}`,
+    });
 
     await logSystemEvent({
       level: 'info',
@@ -915,7 +952,7 @@ router.post('/templates', async (req, res) => {
 // @desc    Update dynamic template field
 router.put('/templates/:id', async (req, res) => {
   try {
-    const { fieldName, fieldType, options, isRequired, defaultValue, description, isActive } = req.body;
+    const { fieldName, category, fieldType, options, isRequired, defaultValue, description, isActive, semesterNumber } = req.body;
     const field = await DynamicField.findById(req.params.id);
 
     if (!field) {
@@ -923,12 +960,14 @@ router.put('/templates/:id', async (req, res) => {
     }
 
     if (fieldName) field.fieldName = fieldName.trim();
+    if (category) field.category = category;
     if (fieldType) field.fieldType = fieldType;
     if (Array.isArray(options)) field.options = options;
     if (isRequired !== undefined) field.isRequired = Boolean(isRequired);
     if (defaultValue !== undefined) field.defaultValue = defaultValue;
     if (description !== undefined) field.description = description;
     if (isActive !== undefined) field.isActive = Boolean(isActive);
+    if (semesterNumber !== undefined) field.semesterNumber = semesterNumber ? Number(semesterNumber) : null;
 
     await field.save();
 
@@ -1031,17 +1070,14 @@ router.post('/templates/semester/add', async (req, res) => {
       }
     }
 
-    // Broadcast in-app notification to all students
+    // Broadcast in-app notification to all students via fast bulk insert
     const students = await User.find({ role: 'student' }).select('_id');
-    for (const st of students) {
-      await createNotification({
-        recipientId: st._id,
-        senderUser: req.user,
-        type: 'announcement',
-        title: `Academic Update: Semester ${semNum} SGPA Slot Initialized`,
-        message: `Admin has added Semester ${semNum} to the academic records. Please update your SGPA score. Overall CGPA will be automatically recomputed.`,
-      });
-    }
+    await createBulkNotifications({
+      recipientIds: students.map((st) => st._id || st.id).filter(Boolean),
+      type: 'announcement',
+      title: `Academic Update: Semester ${semNum} SGPA Slot Initialized`,
+      message: `Admin has added Semester ${semNum} to the academic records. Please update your SGPA score. Overall CGPA will be automatically recomputed.`,
+    });
 
     await logSystemEvent({
       level: 'info',
