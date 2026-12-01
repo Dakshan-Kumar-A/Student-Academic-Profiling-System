@@ -1,11 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const xlsx = require('xlsx');
-const mongoose = require('mongoose');
-const StudentProfile = require('../models/StudentProfile');
-const DepartmentDrive = require('../models/DepartmentDrive');
-const PlacementUnwillingness = require('../models/PlacementUnwillingness');
-const User = require('../models/User');
+const { StudentProfile, DepartmentDrive, PlacementUnwillingness, User } = require('../models');
 const { protect } = require('../middleware/auth');
 const { logSystemEvent } = require('../utils/logger');
 
@@ -831,6 +827,348 @@ router.get('/5-unwillingness-and-placed', async (req, res) => {
   } catch (error) {
     console.error('Error generating Excel 5 (Unwillingness & Placed):', error);
     return res.status(500).json({ success: false, message: 'Failed to generate unwillingness & placed excel', error: error.message });
+  }
+});
+
+// ============================================================================
+// DRIVE TRACKER EXCEL (DEFAULT PER DRIVE FOR PLACEMENT COORDINATORS & OFFICERS)
+// Tracks: Eligible Students, Opted Students, Round Evaluations, Placed Students
+// ============================================================================
+router.get('/drive/:id/tracker', async (req, res) => {
+  try {
+    const drive = await DepartmentDrive.findById(req.params.id);
+    if (!drive) {
+      return res.status(404).json({ success: false, message: 'Placement drive not found' });
+    }
+
+    const deptScope = resolveDepartmentScope(req);
+    const studentQuery = deptScope ? { department: { $regex: new RegExp(`^${deptScope}$`, 'i') } } : {};
+    const allStudents = await StudentProfile.find(studentQuery).sort({ rollNumber: 1 }).lean();
+
+    const optIns = drive.optIns || drive.optInStudents || [];
+    const evaluations = drive.roundEvaluations || [];
+    const rounds = drive.rounds || [];
+
+    const optInsMap = new Map();
+    optIns.forEach((o) => {
+      if (o.rollNumber) optInsMap.set(o.rollNumber.trim().toUpperCase(), o);
+      if (o.studentId) optInsMap.set(String(o.studentId), o);
+    });
+
+    const evaluationsMap = new Map();
+    evaluations.forEach((ev) => {
+      if (ev.rollNumber) evaluationsMap.set(ev.rollNumber.trim().toUpperCase(), ev);
+      if (ev.studentId) evaluationsMap.set(String(ev.studentId), ev);
+    });
+
+    // Determine Eligible Students
+    const eligibleStudents = allStudents.filter((s) => {
+      // Department Eligibility
+      const eligibleDepts = (drive.eligibleDepartments || drive.departmentsEligible || []).map((d) => String(d).toUpperCase());
+      if (drive.driveScope !== 'college_wide' && drive.department !== 'All Departments' && eligibleDepts.length > 0) {
+        const sDept = (s.department || '').toUpperCase();
+        const match = eligibleDepts.some((d) => d === sDept);
+        if (!match && drive.department?.toUpperCase() !== sDept) return false;
+      }
+      // Min CGPA
+      if (drive.minCGPA > 0 && (s.currentCGPA || 0) < drive.minCGPA) return false;
+      // Standing Arrears
+      if (!drive.standingArrearsAllowed && (s.standingArrearsCount || 0) > 0) return false;
+      if (drive.standingArrearsAllowed && (s.standingArrearsCount || 0) > (drive.maxStandingArrears || 0)) return false;
+      // History Arrears
+      if (!drive.historyArrearsAllowed && (s.historyArrearsCount || 0) > 0) return false;
+      if (drive.historyArrearsAllowed && (s.historyArrearsCount || 0) > (drive.maxHistoryArrears || 0)) return false;
+      return true;
+    });
+
+    const wb = xlsx.utils.book_new();
+
+    // ----------------------------------------------------
+    // SHEET 1: Drive Summary
+    // ----------------------------------------------------
+    const placedStudentsList = evaluations.filter((ev) => ev.finalStatus === 'Placed');
+    const optedInList = optIns.filter((o) => o.status === 'Opted-In');
+
+    const summaryRows = [
+      ['CAMPUS RECRUITMENT DRIVE TRACKER & EVALUATION SUMMARY'],
+      ['Generated On', new Date().toLocaleString()],
+      [],
+      ['Company Name', drive.companyName || ''],
+      ['Job Location', drive.jobLocation || 'Campus'],
+      ['Drive Type', drive.driveType || (drive.driveScope === 'college_wide' ? 'On-Campus' : 'Off-Campus')],
+      ['Offer Type', drive.offerType || 'Full Time'],
+      ['Eligible Departments', (drive.eligibleDepartments || drive.departmentsEligible || []).join(', ') || drive.department || 'All'],
+      ['Minimum CGPA', drive.minCGPA || 0],
+      ['Standing Arrears Allowed', drive.standingArrearsAllowed ? `Yes (Max: ${drive.maxStandingArrears})` : 'No'],
+      ['History Arrears Allowed', drive.historyArrearsAllowed ? `Yes (Max: ${drive.maxHistoryArrears})` : 'No'],
+      ['Opt-in Deadline', drive.optInDeadline ? new Date(drive.optInDeadline).toLocaleString() : 'Open'],
+      [],
+      ['METRIC', 'COUNT'],
+      ['Total Eligible Students', eligibleStudents.length],
+      ['Total Opted-In Students', optedInList.length],
+      ['Total Placed Students', placedStudentsList.length],
+      [],
+      ['RECRUITMENT ROUNDS CONFIGURATION'],
+      ['Round Number', 'Round Name'],
+      ...rounds.map((r, i) => [r.roundNumber || i + 1, r.roundName || `Round ${i + 1}`]),
+    ];
+    const wsSummary = xlsx.utils.aoa_to_sheet(summaryRows);
+    wsSummary['!cols'] = [{ wch: 30 }, { wch: 45 }];
+    xlsx.utils.book_append_sheet(wb, wsSummary, 'Drive_Summary');
+
+    // ----------------------------------------------------
+    // SHEET 2: Eligible Students
+    // ----------------------------------------------------
+    const eligibleHeaders = [
+      'S.No', 'Roll Number', 'Student Name', 'Department', 'Section', 'Email',
+      'CGPA', 'Standing Arrears', 'History Arrears', 'Career Goal', 'Opt-In Status', 'Selected Roles', 'Opted Date'
+    ];
+    const eligibleRows = [eligibleHeaders];
+    eligibleStudents.forEach((st, idx) => {
+      const rollKey = (st.rollNumber || '').trim().toUpperCase();
+      const opt = optInsMap.get(rollKey) || optInsMap.get(String(st.userId?._id || st.userId || ''));
+      eligibleRows.push([
+        idx + 1,
+        st.rollNumber || '',
+        st.name || '',
+        st.department || '',
+        st.section || 'A',
+        st.email || '',
+        st.currentCGPA || 0,
+        st.standingArrearsCount || 0,
+        st.historyArrearsCount || 0,
+        st.careerGoal?.primaryGoal || st.careerGoal || 'Placement',
+        opt ? opt.status : 'Not Responded',
+        opt && opt.selectedRoles ? opt.selectedRoles.join(', ') : '-',
+        opt && opt.optedAt ? new Date(opt.optedAt).toLocaleDateString() : '-',
+      ]);
+    });
+    const wsEligible = xlsx.utils.aoa_to_sheet(eligibleRows);
+    wsEligible['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 24 }, { wch: 16 }, { wch: 8 }, { wch: 28 }, { wch: 8 }, { wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 24 }, { wch: 14 }];
+    xlsx.utils.book_append_sheet(wb, wsEligible, 'Eligible_Students');
+
+    // ----------------------------------------------------
+    // SHEET 3: Opted-In Students
+    // ----------------------------------------------------
+    const optedHeaders = ['S.No', 'Roll Number', 'Student Name', 'Department', 'Section', 'Email', 'CGPA', 'Selected Roles', 'Status', 'Opted At'];
+    const optedRows = [optedHeaders];
+    optedInList.forEach((opt, idx) => {
+      optedRows.push([
+        idx + 1,
+        opt.rollNumber || '',
+        opt.studentName || '',
+        opt.department || '',
+        opt.section || 'A',
+        opt.email || '',
+        opt.currentCGPA || 0,
+        Array.isArray(opt.selectedRoles) ? opt.selectedRoles.join(', ') : (opt.selectedRoles || '-'),
+        opt.status || 'Opted-In',
+        opt.optedAt ? new Date(opt.optedAt).toLocaleString() : '-',
+      ]);
+    });
+    const wsOpted = xlsx.utils.aoa_to_sheet(optedRows);
+    wsOpted['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 24 }, { wch: 16 }, { wch: 8 }, { wch: 28 }, { wch: 8 }, { wch: 26 }, { wch: 14 }, { wch: 22 }];
+    xlsx.utils.book_append_sheet(wb, wsOpted, 'Opted_Students');
+
+    // ----------------------------------------------------
+    // SHEET 4: Round-Level Evaluations
+    // ----------------------------------------------------
+    const roundHeaders = ['S.No', 'Roll Number', 'Student Name', 'Department'];
+    rounds.forEach((r, idx) => {
+      roundHeaders.push(`Round ${r.roundNumber || idx + 1}: ${r.roundName || 'Round'}`);
+      roundHeaders.push(`Round ${r.roundNumber || idx + 1} Remarks`);
+    });
+    roundHeaders.push('Absent Count', 'Final Status', 'Placed Role', 'Placed CTC');
+
+    const evalRows = [roundHeaders];
+    evaluations.forEach((ev, idx) => {
+      const row = [
+        idx + 1,
+        ev.rollNumber || '',
+        ev.studentName || '',
+        ev.department || '',
+      ];
+      rounds.forEach((r, rIdx) => {
+        const studentRound = (ev.rounds || []).find((sr) => sr.roundNumber === (r.roundNumber || rIdx + 1));
+        row.push(studentRound ? studentRound.status : '-');
+        row.push(studentRound ? studentRound.remarks || '-' : '-');
+      });
+      row.push(
+        ev.absentCount || 0,
+        ev.finalStatus || 'Not Placed',
+        ev.placedRole || '-',
+        ev.placedCTC || '-'
+      );
+      evalRows.push(row);
+    });
+    const wsEval = xlsx.utils.aoa_to_sheet(evalRows);
+    wsEval['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 24 }, { wch: 16 }, ...rounds.flatMap(() => [{ wch: 18 }, { wch: 24 }]), { wch: 14 }, { wch: 16 }, { wch: 22 }, { wch: 16 }];
+    xlsx.utils.book_append_sheet(wb, wsEval, 'Round_Evaluations');
+
+    // ----------------------------------------------------
+    // SHEET 5: Placed Students
+    // ----------------------------------------------------
+    const placedHeaders = ['S.No', 'Roll Number', 'Student Name', 'Department', 'Company', 'Designation / Role', 'Package CTC', 'Offer Type', 'Placement Status'];
+    const placedRows = [placedHeaders];
+    placedStudentsList.forEach((pl, idx) => {
+      placedRows.push([
+        idx + 1,
+        pl.rollNumber || '',
+        pl.studentName || '',
+        pl.department || '',
+        drive.companyName || '',
+        pl.placedRole || 'Selected Role',
+        pl.placedCTC || 'CTC As Agreed',
+        drive.offerType || 'Full Time',
+        'Placed',
+      ]);
+    });
+    const wsPlaced = xlsx.utils.aoa_to_sheet(placedRows);
+    wsPlaced['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 24 }, { wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 16 }, { wch: 16 }, { wch: 16 }];
+    xlsx.utils.book_append_sheet(wb, wsPlaced, 'Placed_Students');
+
+    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    const safeName = (drive.companyName || 'Drive').replace(/[^a-zA-Z0-9_-]/g, '_');
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}_Drive_Master_Tracker_${Date.now()}.xlsx"`);
+    return res.send(buffer);
+  } catch (error) {
+    console.error('Error generating Drive Tracker Excel:', error);
+    return res.status(500).json({ success: false, message: 'Failed to generate Drive Tracker Excel', error: error.message });
+  }
+});
+
+// ============================================================================
+// SAMPLE BLANK EXCEL TEMPLATES FOR EXCELS CENTRE
+// Downloadable templates for all institutional formats
+// ============================================================================
+router.get('/sample-template/:type', async (req, res) => {
+  try {
+    const { type } = req.params;
+    const wb = xlsx.utils.book_new();
+
+    if (type === '1-qs-gauge') {
+      const rows = [
+        [],
+        ['', '', '', '', '', 'QS I-Gauge Data-2025-26 [SAMPLE TEMPLATE]'],
+        ['', '', '', '', '', 'Department : SAMPLE DEPARTMENT'],
+        ['', '', '', '', '', 'AY: 2025-2026'],
+        [],
+        [
+          '', '', '',
+          'Placement', '', '', '', '', '', '',
+          'Self Employed/Entrepreneur', '', '', '',
+          'Higher Studies', '', '', '', ''
+        ],
+        [
+          'S.No', 'Enrollment ID', 'Student Full Name',
+          'Company Name 1', 'Salary Package (INR LPA) 1', 'On/Off Campus 1',
+          'Company Name 2', 'Salary Package (INR LPA) 2', 'On/Off Campus 2',
+          'Placement Remarks',
+          'Enterprise/Startup Name', 'Designation / Role', 'Annual Income/Turnover', 'Entrepreneurship Remarks',
+          'Degree / Program', 'Institution / University Name', 'Specialization', 'Year of Admission', 'Higher Studies Remarks'
+        ],
+        [
+          1, '21CS001', 'Sample Student A',
+          'Google Inc.', 18.5, 'On-Campus',
+          '', '', '',
+          'Cleared Final Technical Round',
+          '', '', '', '',
+          '', '', '', '', ''
+        ],
+        [
+          2, '21CS002', 'Sample Student B',
+          '', '', '',
+          '', '', '',
+          '',
+          '', '', '', '',
+          'MS in CS', 'Stanford University', 'AI & Systems', 2025, 'Admit Letter Received'
+        ],
+        [
+          3, '21CS003', 'Sample Student C',
+          '', '', '',
+          '', '', '',
+          '',
+          'NextGen AI Pvt Ltd', 'Founder & CTO', 8.0, 'Registered DPIIT Startup',
+          '', '', '', '', ''
+        ]
+      ];
+      const ws = xlsx.utils.aoa_to_sheet(rows);
+      ws['!cols'] = [{ wch: 6 }, { wch: 16 }, { wch: 24 }, { wch: 22 }, { wch: 24 }, { wch: 16 }, { wch: 22 }, { wch: 24 }, { wch: 16 }, { wch: 20 }, { wch: 24 }, { wch: 20 }, { wch: 20 }, { wch: 20 }, { wch: 20 }, { wch: 28 }, { wch: 22 }, { wch: 18 }, { wch: 20 }];
+      xlsx.utils.book_append_sheet(wb, ws, 'QS_I-Gauge_Template');
+    } else if (type === '3-drives-detail') {
+      const summaryRows = [
+        ['COMPANY RECRUITMENT DRIVES MULTI-SHEET WORKBOOK [SAMPLE TEMPLATE]'],
+        ['This workbook contains separate sheets for each campus drive with eligible & opted students.'],
+        [],
+        ['Drive Name', 'Offer Type', 'Min CGPA', 'Standing Arrears Allowed', 'History Arrears Allowed'],
+        ['Amazon SDE', 'Full Time', 7.5, 'No', 'No'],
+        ['TCS Digital', 'Full Time', 6.5, 'Yes (Max 1)', 'Yes (Max 2)'],
+      ];
+      const wsSummary = xlsx.utils.aoa_to_sheet(summaryRows);
+      wsSummary['!cols'] = [{ wch: 20 }, { wch: 16 }, { wch: 12 }, { wch: 24 }, { wch: 24 }];
+      xlsx.utils.book_append_sheet(wb, wsSummary, 'Summary');
+
+      const sampleDriveRows = [
+        ['Drive: Amazon SDE', 'Location: Bangalore', 'Type: On-Campus', 'Offer: Full Time'],
+        ['Min CGPA: 7.5', 'Standing Arrears Allowed: No', 'History Arrears Allowed: No'],
+        [],
+        ['S.No', 'Roll Number', 'Student Name', 'Department', 'Sec', 'CGPA', 'Arrears', 'Opt-In Status', 'Selected Roles', 'Round 1 Assessment', 'Final Status'],
+        [1, '21CS001', 'Sample Student', 'CSE', 'A', 8.8, 0, 'Opted-In', 'Software Development Engineer', 'Passed', 'In Progress'],
+      ];
+      const wsDrive = xlsx.utils.aoa_to_sheet(sampleDriveRows);
+      wsDrive['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 22 }, { wch: 16 }, { wch: 6 }, { wch: 8 }, { wch: 8 }, { wch: 14 }, { wch: 28 }, { wch: 20 }, { wch: 16 }];
+      xlsx.utils.book_append_sheet(wb, wsDrive, 'Amazon_SDE_Sample');
+    } else if (type === '4-master-tracking') {
+      const headers = [
+        'S.No', 'Roll Number', 'Student Name', 'Department', 'Sec', 'Category', 'CGPA',
+        'Standing Arrears', 'History Arrears', 'Cleared Arrears',
+        'Career Goal', 'Domain Interest',
+        'Placement Status', 'Placed Company', 'Package CTC (LPA)', 'Job Role', 'Placement Type',
+        'Assigned Mentor'
+      ];
+      const sampleRows = [
+        headers,
+        [1, '21CS001', 'Sample Student 1', 'CSE', 'A', 'Day Scholar', 8.5, 0, 0, 0, 'Placement', 'Full Stack Development', 'Placed', 'Zoho Corp', 8.4, 'Software Developer', 'On-Campus', 'Dr. Grace Hopper'],
+        [2, '21CS002', 'Sample Student 2', 'CSE', 'B', 'Hosteller', 7.2, 1, 1, 0, 'Higher Studies', 'Data Science', 'Unplaced', '-', '-', '-', '-', 'Prof. Alan Turing'],
+      ];
+      const ws = xlsx.utils.aoa_to_sheet(sampleRows);
+      ws['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 22 }, { wch: 16 }, { wch: 6 }, { wch: 12 }, { wch: 8 }, { wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 22 }, { wch: 16 }, { wch: 20 }, { wch: 16 }, { wch: 20 }, { wch: 16 }, { wch: 22 }];
+      xlsx.utils.book_append_sheet(wb, ws, 'Master_Tracking_Template');
+    } else if (type === '5-unwillingness-and-placed') {
+      const ws1Rows = [
+        ['S.No', 'Roll Number', 'Student Name', 'Department', 'Section', 'Email', 'Mobile', 'CGPA', 'Career Choice', 'Reason For Unwillingness', 'Status'],
+        [1, '21CS010', 'Higher Studies Student', 'CSE', 'A', 'hs@college.edu', '9876543210', 8.2, 'Higher Studies', 'Preparing for GRE/TOEFL abroad', 'Form Submitted & Locked'],
+      ];
+      const ws1 = xlsx.utils.aoa_to_sheet(ws1Rows);
+      ws1['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 24 }, { wch: 16 }, { wch: 8 }, { wch: 28 }, { wch: 14 }, { wch: 8 }, { wch: 18 }, { wch: 32 }, { wch: 24 }];
+      xlsx.utils.book_append_sheet(wb, ws1, 'Placement_Unwillingness');
+
+      const ws2Rows = [
+        ['S.No', 'Roll Number', 'Student Name', 'Department', 'Section', 'Email', 'Mobile', 'CGPA', 'Offer #', 'Company Name', 'Job Role', 'Salary Package (LPA)', 'Placement Type', 'Offer Type', 'Date of Offer'],
+        [1, '21CS001', 'Placed Student', 'CSE', 'A', 'placed@college.edu', '9876543211', 8.8, 1, 'Microsoft', 'Software Engineer', 16.0, 'On-Campus', 'Full Time', '2025-11-20'],
+      ];
+      const ws2 = xlsx.utils.aoa_to_sheet(ws2Rows);
+      ws2['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 24 }, { wch: 16 }, { wch: 8 }, { wch: 28 }, { wch: 14 }, { wch: 8 }, { wch: 10 }, { wch: 24 }, { wch: 22 }, { wch: 20 }, { wch: 16 }, { wch: 16 }, { wch: 14 }];
+      xlsx.utils.book_append_sheet(wb, ws2, 'Placement_Records');
+    } else {
+      // General custom template
+      const defaultRows = [
+        ['S.No', 'Roll Number', 'Student Name', 'Department', 'Section', 'CGPA', 'Arrears', 'Placement Status', 'Placed Company', 'Package CTC'],
+        [1, '21CS001', 'Sample Student', 'CSE', 'A', 8.5, 0, 'Placed', 'Sample Tech', 7.5],
+      ];
+      const ws = xlsx.utils.aoa_to_sheet(defaultRows);
+      ws['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 22 }, { wch: 16 }, { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 16 }, { wch: 20 }, { wch: 14 }];
+      xlsx.utils.book_append_sheet(wb, ws, 'Sample_Template');
+    }
+
+    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="Sample_Template_${type}_${Date.now()}.xlsx"`);
+    return res.send(buffer);
+  } catch (error) {
+    console.error('Error generating sample template:', error);
+    return res.status(500).json({ success: false, message: 'Failed to generate sample template', error: error.message });
   }
 });
 

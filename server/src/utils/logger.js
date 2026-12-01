@@ -1,4 +1,4 @@
-const SystemLog = require('../models/SystemLog');
+const prisma = require('../prisma');
 
 const logSystemEvent = async ({
   level = 'info',
@@ -15,18 +15,24 @@ const logSystemEvent = async ({
   try {
     let ipAddress = '';
     let userAgent = '';
+    let userId = null;
 
     if (req) {
       ipAddress = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || '';
       userAgent = req.headers['user-agent'] || '';
       if (!performedBy && req.user) {
+        userId = req.user.id || req.user._id;
         performedBy = {
-          userId: req.user._id,
+          userId: userId,
           name: req.user.name,
           email: req.user.email,
           role: req.user.role,
         };
       }
+    }
+
+    if (performedBy && performedBy.userId) {
+      userId = performedBy.userId;
     }
 
     let errorDetails = { message: '', stack: '', code: '' };
@@ -40,24 +46,26 @@ const logSystemEvent = async ({
       };
     }
 
-    const logEntry = new SystemLog({
-      level,
-      isError,
-      module,
-      action,
-      message,
-      performedBy: performedBy || { name: 'System', role: 'system' },
-      targetUser: targetUser || {},
-      ipAddress,
-      userAgent,
-      details,
-      errorDetails,
+    await prisma.systemLog.create({
+      data: {
+        userId: userId || undefined,
+        level,
+        module,
+        action: action || 'UNKNOWN',
+        ipAddress,
+        userAgent,
+        details: {
+          message: message || '',
+          isError,
+          performedBy: performedBy || { name: 'System', role: 'system' },
+          targetUser: targetUser || {},
+          error: errorDetails,
+          ...details,
+        },
+      },
     });
-
-    await logEntry.save();
-    return logEntry;
   } catch (err) {
-    console.error('Failed to write system log to MongoDB:', err.message);
+    console.error('Failed to write system log:', err.message);
   }
 };
 

@@ -1,8 +1,9 @@
 const express = require('express');
 const cors = require('cors');
-const mongoose = require('mongoose');
 const dotenv = require('dotenv');
 const path = require('path');
+const prisma = require('./prisma');
+const { clerkMiddleware } = require('@clerk/express');
 
 dotenv.config();
 
@@ -17,7 +18,6 @@ const excelRoutes = require('./routes/excelRoutes');
 const studentRoutes = require('./routes/studentRoutes');
 const communicationRoutes = require('./routes/communicationRoutes');
 const { logSystemEvent } = require('./utils/logger');
-const { seedInitialAdmin } = require('./utils/seed');
 
 const app = express();
 
@@ -28,13 +28,13 @@ app.use(cors({
 }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use(clerkMiddleware());
 
 // Serve static uploads (for student resumes, documents)
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
 // Request logger for debugging (non-blocking)
 app.use((req, res, next) => {
-  // Only log API requests in development console
   if (req.url.startsWith('/api') && process.env.NODE_ENV !== 'production') {
     console.log(`[${req.method}] ${req.url}`);
   }
@@ -53,17 +53,29 @@ app.use('/api/excels', excelRoutes);
 app.use('/api/student', studentRoutes);
 app.use('/api/communication', communicationRoutes);
 
-// Health check endpoint
-app.get('/api/health', (req, res) => {
+// Health check endpoint (Strictly Supabase PostgreSQL)
+app.get('/api/health', async (req, res) => {
+  let dbStatus = 'disconnected';
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    dbStatus = 'connected';
+  } catch (e) {
+    dbStatus = 'error: ' + e.message;
+  }
+
   res.status(200).json({
     status: 'online',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
-    database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+    database: {
+      provider: 'Supabase PostgreSQL (Prisma)',
+      status: dbStatus,
+    },
+    auth: 'Clerk / Institutional Session',
   });
 });
 
-// Centralized Error Handling Middleware (Catches and logs unexpected server errors)
+// Centralized Error Handling Middleware
 app.use(async (err, req, res, next) => {
   console.error('Unhandled Application Error:', err);
 
@@ -89,22 +101,10 @@ app.use(async (err, req, res, next) => {
   });
 });
 
-// Connect to MongoDB & Start Server
 const PORT = process.env.PORT || 5000;
-const MONGODB_URI = process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/student_profiling_system';
 
-mongoose
-  .connect(MONGODB_URI)
-  .then(async () => {
-    console.log('Connected to MongoDB successfully.');
-    // Seed initial admin account
-    await seedInitialAdmin();
+app.listen(PORT, () => {
+  console.log(`SCAPS Server running strictly on Supabase PostgreSQL (Prisma) on port ${PORT}.`);
+});
 
-    app.listen(PORT, () => {
-      console.log(`Server running on port ${PORT} in ${process.env.NODE_ENV || 'development'} mode.`);
-    });
-  })
-  .catch((err) => {
-    console.error('MongoDB connection error:', err.message);
-    process.exit(1);
-  });
+module.exports = app;

@@ -1,10 +1,11 @@
-const Notification = require('../models/Notification');
+const prisma = require('../prisma');
 
 /**
  * Dispatch a single in-app notification
  */
 const createNotification = async ({
   recipientId,
+  recipient,
   sender,
   type = 'message_received',
   title,
@@ -12,25 +13,21 @@ const createNotification = async ({
   relatedId = null,
   link = '',
 }) => {
-  if (!recipientId || !title || !message) return null;
+  const targetUserId = recipientId || recipient;
+  if (!targetUserId || !title || !message) return null;
 
   try {
-    const notification = new Notification({
-      recipient: recipientId,
-      sender: {
-        userId: sender?.userId || sender?._id,
-        name: sender?.name || 'System',
-        role: sender?.role || '',
+    const notification = await prisma.notification.create({
+      data: {
+        userId: String(targetUserId),
+        title,
+        message,
+        type,
+        link: link || '',
+        isRead: false,
       },
-      type,
-      title,
-      message,
-      relatedId,
-      link,
-      isRead: false,
     });
 
-    await notification.save();
     return notification;
   } catch (err) {
     console.error('Failed to create notification:', err.message);
@@ -50,29 +47,27 @@ const createBulkNotifications = async ({
   relatedId = null,
   link = '',
 }) => {
-  if (!Array.isArray(recipientIds) || recipientIds.length === 0) return [];
+  if (!recipientIds.length || !title || !message) return 0;
 
   try {
-    const docs = recipientIds.map((rId) => ({
-      recipient: rId,
-      sender: {
-        userId: sender?.userId || sender?._id,
-        name: sender?.name || 'System',
-        role: sender?.role || '',
-      },
-      type,
+    const data = recipientIds.map((id) => ({
+      userId: String(id),
       title,
       message,
-      relatedId,
-      link,
+      type,
+      link: link || '',
       isRead: false,
     }));
 
-    const result = await Notification.insertMany(docs);
-    return result;
+    const result = await prisma.notification.createMany({
+      data,
+      skipDuplicates: true,
+    });
+
+    return result.count;
   } catch (err) {
     console.error('Failed to create bulk notifications:', err.message);
-    return [];
+    return 0;
   }
 };
 
