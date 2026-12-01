@@ -1,0 +1,280 @@
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id               String          @id @default(uuid())
+  clerkUserId      String?         @unique
+  name             String
+  email            String          @unique
+  password         String?         @default("")
+  role             String          @default("student")
+  rollNumber       String?         @default("")
+  department       String?         @default("")
+  mentorId         String?
+  mentor           User?           @relation("MentorMentees", fields: [mentorId], references: [id])
+  mentees          User[]          @relation("MentorMentees")
+  status           String          @default("active")
+  mustChangePassword Boolean       @default(false)
+  tempPassword     Json?           @default("{}")
+  lastLogin        DateTime?
+  
+  // Account Deletion Workflow
+  deletionPending  Boolean         @default(false)
+  deletionReason   String?         @default("")
+  deletionStatus   String          @default("none")
+  deletionReqAt    DateTime?
+  deletionTarget   String?         @default("none")
+  deletionRemarks  String?         @default("")
+  deletionRespAt   DateTime?
+  deletionRequest  Json?           @default("{}")
+
+  profile          StudentProfile?
+  studentMentees   StudentProfile[] @relation("StudentProfileMentor")
+  ticketsRaised    Ticket[]        @relation("UserTickets")
+  systemLogs       SystemLog[]     @relation("UserLogs")
+  
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+}
+
+model StudentProfile {
+  id                    String    @id @default(uuid())
+  userId                String    @unique
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rollNumber            String    @unique
+  registerNumber        String?   @default("")
+  name                  String
+  email                 String
+  department            String
+  section               String    @default("A")
+  batch                 String    @default("2023-2027")
+  dob                   DateTime?
+  gender                String?   @default("")
+  mobileNumber          String?   @default("")
+  personalEmail         String?   @default("")
+  residentialAddress    String?   @default("")
+  studentCategory       String?   @default("")
+  hostelName            String?   @default("")
+  distanceFromCollege   Float?    @default(0.0)
+
+  // Assigned Mentor
+  mentorId              String?
+  mentor                User?     @relation("StudentProfileMentor", fields: [mentorId], references: [id])
+  
+  // Academic Metrics
+  currentCGPA           Float     @default(0.0)
+  totalStandingArrears  Int       @default(0)
+  totalHistoryArrears   Int       @default(0)
+  standingArrearsCount  Int       @default(0)
+  historyArrearsCount   Int       @default(0)
+  clearedArrearsCount   Int       @default(0)
+
+  // Placement & Career
+  placementStatus       Json?     @default("{\"isPlaced\": false, \"placementType\": \"None\", \"companyName\": \"\", \"packageCTC\": 0, \"jobRole\": \"\"}")
+  placedCompany         String?   @default("")
+  placedPackageLPA      Float?    @default(0.0)
+  placedRole            String?   @default("")
+  placementMode         String?   @default("")
+  placementOffers       Json      @default("[]")
+  careerGoal            Json?     @default("{\"primaryGoal\": \"Placement\"}")
+  careerPreferences     Json      @default("{}")
+
+  // Portfolio & Profile
+  technicalProfile      Json?     @default("{}")
+  technicalSkills       Json      @default("[]")
+  skills                Json      @default("[]")
+  selfEvaluation        Json?     @default("{}")
+  profileCompleteness   Float     @default(0.0)
+  resume                Json?     @default("{}")
+  resumeUrl             String?   @default("")
+
+  // Structured Documents stored as JSONB for high flexibility
+  semesters             Json      @default("[]")
+  arrears               Json      @default("[]")
+  arrearHistory         Json      @default("[]")
+  projects              Json      @default("[]")
+  certifications        Json      @default("[]")
+  parentDetails         Json      @default("{}")
+  mentorRemarks         Json      @default("[]")
+  coordinatorRemarks    Json      @default("[]")
+
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model DepartmentDrive {
+  id                    String    @id @default(uuid())
+  companyName           String
+  companyLogo           String?   @default("")
+  companyDescription   String?   @default("")
+  jobLocation           String?   @default("")
+  driveType             String    @default("On-Campus")
+  driveScope            String    @default("college_wide")
+  department            String?   @default("")
+  isDepartmentSpecific  Boolean   @default(false)
+  eligibleDepartments   String[]  @default([])
+  departmentsEligible   String[]  @default([])
+  offerType             String?   @default("Full Time")
+  internshipDurationMonths Int?   @default(0)
+  stipend               String?   @default("")
+  minCGPA               Float?    @default(0.0)
+  standingArrearsAllowed Boolean  @default(false)
+  maxStandingArrears    Int?      @default(0)
+  historyArrearsAllowed Boolean   @default(false)
+  maxHistoryArrears     Int?      @default(0)
+  roles                 Json      @default("[]")
+  jobRoles              Json      @default("[]")
+  maxRoleChoicesAllowed Int?      @default(1)
+  driveDate             DateTime?
+  applicationDeadline   DateTime?
+  optInDeadline         DateTime?
+  status                String    @default("Active")
+  customFields          Json      @default("[]")
+  customFormFields      Json      @default("[]")
+  optInStudents         Json      @default("[]")
+  rounds                Json      @default("[]")
+  roundEvaluations      Json      @default("[]")
+  volunteers            Json      @default("[]")
+  eligibilityCriteria   Json?     @default("{}")
+  createdBy             String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model PlacementOfferLetterForm {
+  id                    String    @id @default(uuid())
+  title                 String    @default("Campus Placement & Internship Offer Letter Documentation Desk")
+  instructions          String?   @default("Submit your official offer letter for campus placements or verified internships. Upload proof to verify package and designation.")
+  sampleDocumentUrl     String?   @default("")
+  deadline              DateTime?
+  isActive              Boolean   @default(true)
+  customFields          Json      @default("[]")
+  createdBy             String?
+  submissions           Json      @default("[]")
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model Ticket {
+  id                    String    @id @default(uuid())
+  ticketNumber          String    @unique
+  userId                String
+  user                  User      @relation("UserTickets", fields: [userId], references: [id])
+  ticketType            String
+  category              String    @default("Other")
+  subject               String
+  description           String
+  priority              String    @default("Medium")
+  status                String    @default("Open")
+  adminNotes            String?   @default("")
+  replies               Json      @default("[]")
+  resolvedAt            DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model CommunicationMessage {
+  id                    String    @id @default(uuid())
+  sender                Json?     @default("{}")
+  senderId              String?   @default("")
+  senderName            String?   @default("")
+  senderRole            String?   @default("")
+  senderEmail           String?   @default("")
+  department            String
+  messageType           String    @default("message")
+  channel               String    @default("general_channel")
+  driveId               String?
+  isReadOnly            Boolean   @default(false)
+  subject               String
+  content               String
+  priority              String    @default("Normal")
+  targetGroup           String    @default("all")
+  targetSection         String    @default("all")
+  targetDepartment      String    @default("all")
+  targetRole            String    @default("all")
+  menteesOnly           Boolean   @default(false)
+  isDirectMessage       Boolean   @default(false)
+  directRecipient       Json?     @default("{}")
+  directRecipientId     String?
+  recipients            Json      @default("[]")
+  replies               Json      @default("[]")
+  editedAt              DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model Notification {
+  id                    String    @id @default(uuid())
+  userId                String
+  title                 String
+  message               String
+  type                  String    @default("info")
+  isRead                Boolean   @default(false)
+  link                  String?   @default("")
+  createdAt             DateTime  @default(now())
+}
+
+model SystemLog {
+  id                    String    @id @default(uuid())
+  userId                String?
+  user                  User?     @relation("UserLogs", fields: [userId], references: [id])
+  action                String
+  module                String
+  level                 String    @default("info")
+  ipAddress             String?
+  userAgent             String?
+  details               Json?     @default("{}")
+  createdAt             DateTime  @default(now())
+}
+
+model DynamicField {
+  id                    String    @id @default(uuid())
+  fieldKey              String    @unique
+  fieldName             String
+  category              String    @default("student_profile")
+  fieldType             String    @default("text")
+  isRequired            Boolean   @default(false)
+  options               String[]  @default([])
+  semesterNumber        Int?
+  defaultValue          String?   @default("")
+  description           String?   @default("")
+  isActive              Boolean   @default(true)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model PlacementPolicy {
+  id                    String    @id @default(uuid())
+  batch                 String    @unique @default("2023-2027")
+  ctcMultiplier         Float     @default(2.0)
+  minCtcIncreaseLpa     Float     @default(3.0)
+  dreamTierThresholdLpa Float     @default(10.0)
+  allowDreamUpgrade     Boolean   @default(true)
+  maxOffersAllowed      Int       @default(2)
+  policyDescription     String?   @default("Placed students can only apply for dream company drives offering at least 2x their current placed CTC or >= 10 LPA.")
+  isConfigured          Boolean   @default(true)
+  updatedBy             String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model PlacementUnwillingness {
+  id                    String    @id @default(uuid())
+  title                 String    @default("Placement Unwillingness Undertaking & Documentation Form")
+  instructions          String?   @default("Mandatory undertaking for students opting for Higher Studies or Entrepreneurship instead of campus placement. Upload your signed undertaking form.")
+  sampleDocumentUrl     String?   @default("")
+  deadline              DateTime?
+  isActive              Boolean   @default(true)
+  customFields          Json      @default("[]")
+  createdBy             String?
+  submissions           Json      @default("[]")
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
