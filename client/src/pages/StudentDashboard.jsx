@@ -3,7 +3,7 @@ import Swal from 'sweetalert2';
 import Navbar from '../components/Navbar';
 import CommunicationHub from '../components/CommunicationHub';
 import TicketSupportCenter from '../components/TicketSupportCenter';
-import { studentAPI } from '../services/api';
+import { studentAPI, placementAPI } from '../services/api';
 
 const getCareerGoalText = (cg) => {
   if (!cg) return 'Undecided';
@@ -56,7 +56,13 @@ export default function StudentDashboard() {
   const [loading, setLoading] = useState(true);
 
   // Drives state
-  const [drivesData, setDrivesData] = useState({ departmentDrives: [], placementDrives: [] });
+  const [drivesData, setDrivesData] = useState({ departmentDrives: [], placementDrives: [], volunteerDrives: [] });
+  const [volunteerEvalDrive, setVolunteerEvalDrive] = useState(null);
+  const [volunteerEvalData, setVolunteerEvalData] = useState([]);
+  const [volunteerEvalRounds, setVolunteerEvalRounds] = useState([]);
+  const [volunteerActiveRound, setVolunteerActiveRound] = useState(1);
+  const [volunteerSelectedIds, setVolunteerSelectedIds] = useState([]);
+  const [loadingVolunteerEval, setLoadingVolunteerEval] = useState(false);
   const [drivesTab, setDrivesTab] = useState('placement'); // 'placement', 'department', 'my_tracking'
   const [drivesSearch, setDrivesSearch] = useState('');
   const [drivesFilterOffer, setDrivesFilterOffer] = useState('all');
@@ -87,6 +93,52 @@ export default function StudentDashboard() {
     summary: '',
   });
   const [submittingUnwillingness, setSubmittingUnwillingness] = useState(false);
+
+  // Offer Letter Collection Form State
+  const [offerLetterForm, setOfferLetterForm] = useState(null);
+  const [offerLetterSubmission, setOfferLetterSubmission] = useState(null);
+  const [pendingPlacementOfferPrompt, setPendingPlacementOfferPrompt] = useState(null);
+  const [submittingOfferLetter, setSubmittingOfferLetter] = useState(false);
+  const [offerLetterData, setOfferLetterData] = useState({
+    offerType: 'Job Offer',
+    companyName: '',
+    role: '',
+    ctcOrStipend: '',
+    joiningDate: '',
+    internshipStartDate: '',
+    durationMonths: '',
+    offerLetterUrl: '',
+    remarks: '',
+    customFieldResponses: {},
+  });
+  const [showConversionForm, setShowConversionForm] = useState(false);
+  const [submittingConversion, setSubmittingConversion] = useState(false);
+  const [conversionForm, setConversionForm] = useState({
+    conversionStatus: 'Converted',
+    fteRole: '',
+    fteCtc: '',
+    fteJoiningDate: '',
+    fteOfferLetterUrl: '',
+    currentActivity: 'Certifications for Upskilling',
+    postInternshipDetails: {
+      certificationName: '',
+      provider: '',
+      completionTarget: '',
+      companyName: '',
+      jobRole: '',
+      ctc: '',
+      joiningDate: '',
+      offerLetterUrl: '',
+      breakReason: '',
+      expectedResumeDate: '',
+      universityName: '',
+      programDegree: '',
+      country: '',
+      examName: '',
+      targetYear: '',
+      statusNote: '',
+    },
+  });
 
   // Profile Edit Form State
   const [formData, setFormData] = useState({});
@@ -159,6 +211,7 @@ export default function StudentDashboard() {
         setDrivesData({
           departmentDrives: res.data.departmentDrives || [],
           placementDrives: res.data.placementDrives || [],
+          volunteerDrives: res.data.volunteerDrives || [],
         });
       }
     } catch (err) {
@@ -188,10 +241,66 @@ export default function StudentDashboard() {
     }
   };
 
+  const fetchOfferLetter = async () => {
+    try {
+      const res = await studentAPI.getOfferLetterForm();
+      if (res.data?.success) {
+        setOfferLetterForm(res.data.form || null);
+        const sub = res.data.submission || null;
+        setOfferLetterSubmission(sub);
+        const prompt = res.data.pendingPlacementOfferPrompt || null;
+        setPendingPlacementOfferPrompt(prompt);
+        if (sub) {
+          setOfferLetterData({
+            offerType: sub.offerType || 'Job Offer',
+            companyName: sub.companyName || '',
+            role: sub.role || sub.jobRole || '',
+            ctcOrStipend: sub.ctcOrStipend || sub.packageCTC || sub.stipend || '',
+            joiningDate: sub.joiningDate ? String(sub.joiningDate).slice(0, 10) : '',
+            internshipStartDate: sub.internshipStartDate ? String(sub.internshipStartDate).slice(0, 10) : '',
+            durationMonths: sub.durationMonths || sub.internshipDuration || '',
+            offerLetterUrl: sub.offerLetterUrl || '',
+            remarks: sub.remarks || '',
+            customFieldResponses: sub.customFieldResponses || sub.customResponses || {},
+          });
+          if (sub.internshipEndDate && new Date(sub.internshipEndDate) <= new Date() && !sub.conversionStatus) {
+            setShowConversionForm(true);
+          }
+          if (sub.conversionStatus) {
+            setConversionForm((prev) => ({
+              ...prev,
+              conversionStatus: sub.conversionStatus,
+              fteRole: sub.fteConversionDetails?.fteRole || prev.fteRole,
+              fteCtc: sub.fteConversionDetails?.fteCtc || prev.fteCtc,
+              fteJoiningDate: sub.fteConversionDetails?.fteJoiningDate ? String(sub.fteConversionDetails.fteJoiningDate).slice(0, 10) : prev.fteJoiningDate,
+              fteOfferLetterUrl: sub.fteConversionDetails?.fteOfferLetterUrl || prev.fteOfferLetterUrl,
+              currentActivity: sub.postInternshipOutcome?.currentActivity || prev.currentActivity,
+              postInternshipDetails: {
+                ...prev.postInternshipDetails,
+                ...(sub.postInternshipOutcome?.details || {}),
+              },
+            }));
+          }
+        } else if (prompt) {
+          setOfferLetterData((prev) => ({
+            ...prev,
+            offerType: prompt.offerType || prev.offerType,
+            companyName: prompt.companyName || prev.companyName,
+            role: prompt.role || prev.role,
+            ctcOrStipend: prompt.ctcOrStipend || prev.ctcOrStipend,
+          }));
+        }
+      }
+    } catch (err) {
+      console.error('Failed to fetch offer letter form:', err);
+    }
+  };
+
   useEffect(() => {
     fetchProfile();
     fetchDrives();
     fetchUnwillingness();
+    fetchOfferLetter();
   }, []);
 
   // Handle Section-by-Section Save
@@ -215,6 +324,11 @@ export default function StudentDashboard() {
         });
         fetchProfile();
         fetchDrives();
+        fetchOfferLetter();
+        const updatedGoal = getCareerGoalText(res.data.profile?.careerGoal);
+        if (updatedGoal !== 'Placement' && (activeTab === 'drives' || activeTab === 'offer_letters')) {
+          setActiveTab('overview');
+        }
       }
     } catch (err) {
       Swal.fire('Save Error', err.response?.data?.message || `Failed to save ${sectionName}.`, 'error');
@@ -241,6 +355,11 @@ export default function StudentDashboard() {
         });
         fetchProfile();
         fetchDrives();
+        fetchOfferLetter();
+        const updatedGoal = getCareerGoalText(res.data.profile?.careerGoal);
+        if (updatedGoal !== 'Placement' && (activeTab === 'drives' || activeTab === 'offer_letters')) {
+          setActiveTab('overview');
+        }
       }
     } catch (err) {
       Swal.fire('Error', err.response?.data?.message || 'Failed to save profile changes.', 'error');
@@ -457,15 +576,128 @@ export default function StudentDashboard() {
     }
   };
 
+  const handleSubmitOfferLetter = async (e) => {
+    e.preventDefault();
+    if (!offerLetterData.companyName.trim()) {
+      Swal.fire('Required', 'Please enter the company / organization name.', 'warning');
+      return;
+    }
+    if (!offerLetterData.role.trim()) {
+      Swal.fire('Required', 'Please enter the role / designation offered.', 'warning');
+      return;
+    }
+    if (!offerLetterData.offerLetterUrl.trim()) {
+      Swal.fire('Required', 'Please provide a valid document link or URL for your offer letter.', 'warning');
+      return;
+    }
+
+    try {
+      setSubmittingOfferLetter(true);
+      const res = await studentAPI.submitOfferLetter(offerLetterData);
+      if (res.data?.success) {
+        Swal.fire({
+          icon: 'success',
+          title: 'Offer Letter Submitted!',
+          text: res.data.message || 'Offer letter recorded. Pending verification by the Placement Cell.',
+        });
+        setOfferLetterSubmission(res.data.submission);
+        setPendingPlacementOfferPrompt(null);
+        fetchProfile();
+        fetchOfferLetter();
+      }
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.error || err.response?.data?.message || 'Failed to submit offer letter', 'error');
+    } finally {
+      setSubmittingOfferLetter(false);
+    }
+  };
+
+  const handleSubmitConversion = async (e) => {
+    e.preventDefault();
+    const subId = offerLetterSubmission?.id || offerLetterSubmission?.submissionId || offerLetterSubmission?._id;
+    if (!subId) return;
+    if (conversionForm.conversionStatus === 'Converted' && !conversionForm.fteOfferLetterUrl.trim()) {
+      Swal.fire('Required', 'Please provide your Full-Time Conversion Offer Letter URL.', 'warning');
+      return;
+    }
+    try {
+      setSubmittingConversion(true);
+      const res = await studentAPI.updateOfferLetterConversion(subId, conversionForm);
+      if (res.data?.success) {
+        Swal.fire('Updated!', res.data.message || 'Internship outcome recorded.', 'success');
+        setOfferLetterSubmission(res.data.submission);
+        setShowConversionForm(false);
+        fetchOfferLetter();
+      }
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.message || 'Failed to update conversion status.', 'error');
+    } finally {
+      setSubmittingConversion(false);
+    }
+  };
+
+  const handleOpenVolunteerEvaluator = async (drive) => {
+    setVolunteerEvalDrive(drive);
+    setVolunteerActiveRound(1);
+    setVolunteerSelectedIds([]);
+    setLoadingVolunteerEval(true);
+    try {
+      const res = await placementAPI.getEvaluations(drive._id);
+      if (res.data?.success) {
+        setVolunteerEvalRounds(res.data.rounds || drive.rounds || []);
+        setVolunteerEvalData(res.data.evaluations || []);
+      }
+    } catch (err) {
+      Swal.fire('Access Error', err.response?.data?.message || 'Unable to load round evaluations for this drive.', 'error');
+      setVolunteerEvalDrive(null);
+    } finally {
+      setLoadingVolunteerEval(false);
+    }
+  };
+
+  const handleVolunteerRoundUpdate = async (studentId, roundNumber, status) => {
+    if (!volunteerEvalDrive) return;
+    try {
+      const res = await placementAPI.updateEvaluation(volunteerEvalDrive._id, {
+        studentId,
+        roundNumber,
+        status,
+      });
+      if (res.data?.success) {
+        await handleOpenVolunteerEvaluator(volunteerEvalDrive);
+        setVolunteerActiveRound(roundNumber);
+      }
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.message || 'Failed to update round status.', 'error');
+    }
+  };
+
+  const handleVolunteerBulkUpdate = async (status) => {
+    if (!volunteerEvalDrive || volunteerSelectedIds.length === 0) return;
+    try {
+      const res = await placementAPI.bulkUpdateEvaluations(volunteerEvalDrive._id, {
+        studentIds: volunteerSelectedIds,
+        roundNumber: volunteerActiveRound,
+        status,
+      });
+      if (res.data?.success) {
+        Swal.fire({ icon: 'success', title: res.data.message, timer: 1600, showConfirmButton: false });
+        await handleOpenVolunteerEvaluator(volunteerEvalDrive);
+      }
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.message || 'Bulk update failed.', 'error');
+    }
+  };
+
   const completeness = profile?.profileCompleteness || 0;
   const currentGoalText = getCareerGoalText(formData.careerGoal || profile?.careerGoal);
   const isPlacement = currentGoalText === 'Placement';
-  const isNonPlacement = currentGoalText === 'Higher Studies' || currentGoalText === 'Entrepreneurship';
+  const isNonPlacement = Boolean(currentGoalText && currentGoalText !== 'Placement' && currentGoalText !== 'Undecided');
 
   // Compute live values for academic profile
   const liveSemesters = [1, 2, 3, 4, 5, 6, 7, 8].map((num) => {
     const existing = (formData.semesters || []).find((s) => s.semesterNumber === num);
-    return existing || { semesterNumber: num, sgpa: '', credits: '', attendancePercentage: '' };
+    return existing || { semesterNumber: num, sgpa: '', credits: '' };
   });
   const liveCGPA = computeCGPA(formData.semesters);
   const liveCredits = computeTotalCredits(formData.semesters);
@@ -584,14 +816,51 @@ export default function StudentDashboard() {
                   <i className="bi bi-pencil-square me-1"></i> Profile Filling Page
                 </button>
               </li>
-              <li className="nav-item">
-                <button
-                  className={`nav-link py-2 px-3 fw-semibold rounded-pill ${activeTab === 'drives' ? 'active shadow-sm' : 'text-dark'}`}
-                  onClick={() => setActiveTab('drives')}
-                >
-                  <i className="bi bi-briefcase-fill me-1"></i> Campus Drives
-                </button>
-              </li>
+              {isPlacement && (
+                <li className="nav-item">
+                  <button
+                    className={`nav-link py-2 px-3 fw-semibold rounded-pill ${activeTab === 'drives' ? 'active shadow-sm' : 'text-dark'}`}
+                    onClick={() => setActiveTab('drives')}
+                  >
+                    <i className="bi bi-briefcase-fill me-1"></i> Campus Drives
+                  </button>
+                </li>
+              )}
+
+              {isPlacement && (
+                <li className="nav-item">
+                  <button
+                    className={`nav-link py-2 px-3 fw-semibold rounded-pill ${activeTab === 'offer_letters' ? 'active shadow-sm' : 'text-dark'}`}
+                    onClick={() => setActiveTab('offer_letters')}
+                  >
+                    <i className="bi bi-file-earmark-check-fill me-1 text-success"></i> Offer Letter Submission
+                    {(offerLetterSubmission || pendingPlacementOfferPrompt) && (
+                      <span
+                        className={`badge ms-2 ${
+                          offerLetterSubmission?.status === 'Verified & Placed' || offerLetterSubmission?.verificationStatus === 'Verified'
+                            ? 'bg-success text-white'
+                            : offerLetterSubmission?.status === 'Rejected' || offerLetterSubmission?.verificationStatus === 'Rejected'
+                            ? 'bg-danger text-white'
+                            : 'bg-warning text-dark'
+                        }`}
+                      >
+                        {offerLetterSubmission?.status || offerLetterSubmission?.verificationStatus || 'Action Required'}
+                      </span>
+                    )}
+                  </button>
+                </li>
+              )}
+
+              {(drivesData.volunteerDrives || []).length > 0 && (
+                <li className="nav-item">
+                  <button
+                    className={`nav-link py-2 px-3 fw-semibold rounded-pill ${activeTab === 'volunteer' ? 'active shadow-sm' : 'text-dark'}`}
+                    onClick={() => setActiveTab('volunteer')}
+                  >
+                    <i className="bi bi-person-check-fill me-1 text-primary"></i> Volunteer Duty ({drivesData.volunteerDrives.length})
+                  </button>
+                </li>
+              )}
 
               {/* Requirement: Placement unwillingness forms becomes visible ONLY after student chooses Career Goal other than placement */}
               {isNonPlacement && (
@@ -625,12 +894,36 @@ export default function StudentDashboard() {
           </div>
         </div>
 
+        {/* Prompt Banner when Placement Officer marks Student Placed */}
+        {isPlacement && pendingPlacementOfferPrompt && (
+          <div className="alert alert-success border-success shadow-sm rounded-3 mb-4 d-flex flex-wrap align-items-center justify-content-between gap-3">
+            <div className="d-flex align-items-center gap-3">
+              <i className="bi bi-trophy-fill fs-3 text-success"></i>
+              <div>
+                <h6 className="fw-bold mb-0 text-dark">
+                  Congratulations! You have been marked as Placed at {pendingPlacementOfferPrompt.companyName}
+                  {pendingPlacementOfferPrompt.role ? ` (${pendingPlacementOfferPrompt.role})` : ''}
+                </h6>
+                <div className="small text-secondary">
+                  Please upload your official Offer Letter to complete your institutional placement verification.
+                </div>
+              </div>
+            </div>
+            <button
+              className="btn btn-success btn-sm fw-bold px-3"
+              onClick={() => setActiveTab('offer_letters')}
+            >
+              <i className="bi bi-cloud-arrow-up me-1"></i> Upload Offer Letter Now
+            </button>
+          </div>
+        )}
+
         {/* ========================================================================= */}
         {/* TAB 1: PROFILE OVERVIEW (Neatly Aligned Responsive Showcase) */}
         {/* ========================================================================= */}
         {activeTab === 'overview' && (
           <div className="row g-4">
-            {/* Left Column (4 cols): Identity, Family Contact, Remarks */}
+            {/* Left Column (4 cols): Identity, Family Contact */}
             <div className="col-lg-4">
               {/* Identity Card */}
               <div className="card border-0 shadow-sm rounded-3 mb-4">
@@ -725,49 +1018,6 @@ export default function StudentDashboard() {
                   )}
                 </div>
               </div>
-
-              {/* Mentor Remarks Card */}
-              <div className="card border-0 shadow-sm rounded-3">
-                <div className="card-header bg-white border-bottom p-3">
-                  <h6 className="fw-bold mb-0 text-dark d-flex align-items-center gap-2">
-                    <i className="bi bi-chat-square-quote-fill text-primary"></i> Mentor & Coordinator Remarks
-                  </h6>
-                </div>
-                <div className="card-body p-3">
-                  {profile?.mentorRemarks?.generalRemarks ||
-                  profile?.mentorRemarks?.placementRemarks ||
-                  profile?.mentorRemarks?.higherStudiesRemarks ||
-                  profile?.mentorRemarks?.entrepreneurshipRemarks ? (
-                    <div className="small">
-                      {profile?.mentorRemarks?.placementRemarks && (
-                        <div className="mb-2">
-                          <span className="fw-bold text-dark">Placement:</span> {profile.mentorRemarks.placementRemarks}
-                        </div>
-                      )}
-                      {profile?.mentorRemarks?.higherStudiesRemarks && (
-                        <div className="mb-2">
-                          <span className="fw-bold text-dark">Higher Studies:</span> {profile.mentorRemarks.higherStudiesRemarks}
-                        </div>
-                      )}
-                      {profile?.mentorRemarks?.entrepreneurshipRemarks && (
-                        <div className="mb-2">
-                          <span className="fw-bold text-dark">Entrepreneurship:</span> {profile.mentorRemarks.entrepreneurshipRemarks}
-                        </div>
-                      )}
-                      {profile?.mentorRemarks?.generalRemarks && (
-                        <div className="mb-2">
-                          <span className="fw-bold text-dark">General:</span> {profile.mentorRemarks.generalRemarks}
-                        </div>
-                      )}
-                      <div className="text-muted mt-2 fst-italic" style={{ fontSize: '0.72rem' }}>
-                        Recorded by {profile.mentorRemarks.updatedByName || 'Faculty Mentor'}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="text-muted small fst-italic">No remarks recorded by faculty mentor yet.</div>
-                  )}
-                </div>
-              </div>
             </div>
 
             {/* Right Column (8 cols): Academic Performance, Career Goal, Projects & Certs, Skills */}
@@ -796,7 +1046,6 @@ export default function StudentDashboard() {
                           <th>SGPA</th>
                           <th>Credits</th>
                           <th>Weighted Score</th>
-                          <th>Attendance %</th>
                           <th>Status</th>
                         </tr>
                       </thead>
@@ -807,7 +1056,6 @@ export default function StudentDashboard() {
                           const credVal = s?.credits ? Number(s.credits) : '—';
                           const weightedVal =
                             s?.sgpa && s?.credits ? (Number(s.sgpa) * Number(s.credits)).toFixed(1) : '—';
-                          const attVal = s?.attendancePercentage ? `${s.attendancePercentage}%` : '—';
                           const hasData = Boolean(s && (s.sgpa > 0 || s.credits > 0));
 
                           return (
@@ -816,7 +1064,6 @@ export default function StudentDashboard() {
                               <td className="fw-semibold text-primary">{sgpaVal}</td>
                               <td>{credVal}</td>
                               <td>{weightedVal}</td>
-                              <td>{attVal}</td>
                               <td>
                                 {hasData ? (
                                   <span className="badge bg-success-subtle text-success">Recorded</span>
@@ -1469,11 +1716,10 @@ export default function StudentDashboard() {
                     <table className="table table-sm table-bordered bg-white text-center align-middle small mb-2">
                       <thead className="table-light">
                         <tr>
-                          <th style={{ width: '15%' }}>Semester</th>
-                          <th style={{ width: '25%' }}>SGPA (0.00 - 10.00)</th>
+                          <th style={{ width: '20%' }}>Semester</th>
+                          <th style={{ width: '30%' }}>SGPA (0.00 - 10.00)</th>
                           <th style={{ width: '25%' }}>Credits for Semester</th>
-                          <th style={{ width: '20%' }}>Weighted Score (SGPA × Credits)</th>
-                          <th style={{ width: '15%' }}>Attendance %</th>
+                          <th style={{ width: '25%' }}>Weighted Score (SGPA × Credits)</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1513,17 +1759,6 @@ export default function StudentDashboard() {
                                 />
                               </td>
                               <td className="fw-bold text-secondary">{points}</td>
-                              <td>
-                                <input
-                                  type="number"
-                                  min="0"
-                                  max="100"
-                                  className="form-control form-control-sm text-center"
-                                  placeholder="e.g. 88"
-                                  value={s.attendancePercentage || ''}
-                                  onChange={(e) => handleSemesterChange(s.semesterNumber, 'attendancePercentage', e.target.value)}
-                                />
-                              </td>
                             </tr>
                           );
                         })}
@@ -2019,6 +2254,7 @@ export default function StudentDashboard() {
                                   <option value="Global Certification">Global Certification (AWS/Google/Microsoft/Cisco)</option>
                                   <option value="Industry Recognized">Industry Recognized (Oracle/IBM/RedHat)</option>
                                   <option value="Academic / MOOC">Academic / MOOC (NPTEL/Coursera/edX)</option>
+                                  <option value="Internship Certification">Internship Certification / Industrial Training</option>
                                   <option value="Other">Other Technical Credential</option>
                                 </select>
                               </div>
@@ -2141,7 +2377,7 @@ export default function StudentDashboard() {
         {/* ========================================================================= */}
         {/* TAB 3: CAMPUS DRIVES (With Search, Filter, & 3rd Department Tracking Tab) */}
         {/* ========================================================================= */}
-        {activeTab === 'drives' && (
+        {isPlacement && activeTab === 'drives' && (
           <div>
             {/* Banner if Career Goal is Not Placement */}
             {isNonPlacement && (
@@ -3156,6 +3392,1020 @@ export default function StudentDashboard() {
                   </button>
                 </div>
               </form>
+            )}
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB: OFFER LETTER & INTERNSHIP SUBMISSION */}
+        {/* ========================================================================= */}
+        {isPlacement && activeTab === 'offer_letters' && (
+          <div className="container" style={{ maxWidth: '880px' }}>
+            {/* Header Card */}
+            <div className="card border-0 shadow-sm rounded-4 mb-4 overflow-hidden">
+              <div
+                style={{
+                  height: '10px',
+                  background: 'linear-gradient(90deg, #10b981 0%, #059669 100%)',
+                }}
+              />
+              <div className="card-body p-4">
+                <div className="d-flex align-items-center justify-content-between mb-3">
+                  <div className="d-flex align-items-center gap-2">
+                    <span className="badge bg-success-subtle text-success border border-success-subtle px-3 py-2 rounded-pill fw-semibold">
+                      <i className="bi bi-briefcase-fill me-1"></i> Placement & Internship Cell
+                    </span>
+                    {offerLetterForm?.deadline && (
+                      <span className="badge bg-light text-muted border px-2 py-1">
+                        <i className="bi bi-clock me-1"></i> Due:{' '}
+                        {new Date(offerLetterForm.deadline).toLocaleDateString()}
+                      </span>
+                    )}
+                  </div>
+                  {offerLetterSubmission && (
+                    <span
+                      className={`badge px-3 py-2 rounded-pill fw-bold ${
+                        offerLetterSubmission.status === 'Verified & Placed' || offerLetterSubmission.verificationStatus === 'Verified'
+                          ? 'bg-success text-white'
+                          : offerLetterSubmission.status === 'Rejected' || offerLetterSubmission.verificationStatus === 'Rejected'
+                          ? 'bg-danger text-white'
+                          : 'bg-warning text-dark'
+                      }`}
+                    >
+                      <i
+                        className={`bi me-1 ${
+                          offerLetterSubmission.status === 'Verified & Placed' || offerLetterSubmission.verificationStatus === 'Verified'
+                            ? 'bi-check-circle-fill'
+                            : offerLetterSubmission.status === 'Rejected' || offerLetterSubmission.verificationStatus === 'Rejected'
+                            ? 'bi-x-circle-fill'
+                            : 'bi-hourglass-split'
+                        }`}
+                      ></i>
+                      {offerLetterSubmission.status === 'Verified & Placed' || offerLetterSubmission.verificationStatus === 'Verified'
+                        ? 'Verified & Placed'
+                        : offerLetterSubmission.status === 'Rejected' || offerLetterSubmission.verificationStatus === 'Rejected'
+                        ? 'Rejected / Re-upload Required'
+                        : 'Pending Verification'}
+                    </span>
+                  )}
+                </div>
+
+                <h3 className="fw-bold text-dark mb-2">
+                  {offerLetterForm?.title || 'Offer Letter Submission (Internship & Full-Time)'}
+                </h3>
+                <p className="text-secondary small mb-0">
+                  {offerLetterForm?.instructions ||
+                    'Students who have received internship offers or full-time placement offers through on-campus, off-campus, or referral drives must upload their verified offer letters here. Placement Cell will verify your offer and mark your placement status on institutional records.'}
+                </p>
+                {offerLetterForm?.sampleDocumentUrl && (
+                  <div className="mt-3">
+                    <a
+                      href={offerLetterForm.sampleDocumentUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-sm btn-outline-primary"
+                    >
+                      <i className="bi bi-file-earmark-pdf me-1"></i> View Sample Offer Letter Template / Guidelines
+                    </a>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Submission Status Alert (if already submitted) */}
+            {offerLetterSubmission && (
+              <div
+                className={`alert rounded-3 mb-4 shadow-sm border ${
+                  offerLetterSubmission.status === 'Verified & Placed' || offerLetterSubmission.verificationStatus === 'Verified'
+                    ? 'alert-success border-success'
+                    : offerLetterSubmission.status === 'Rejected' || offerLetterSubmission.verificationStatus === 'Rejected'
+                    ? 'alert-danger border-danger'
+                    : 'alert-warning border-warning'
+                }`}
+              >
+                <div className="d-flex align-items-center justify-content-between">
+                  <div className="d-flex align-items-center gap-3">
+                    <i
+                      className={`bi fs-3 ${
+                        offerLetterSubmission.status === 'Verified & Placed' || offerLetterSubmission.verificationStatus === 'Verified'
+                          ? 'bi-patch-check-fill text-success'
+                          : offerLetterSubmission.status === 'Rejected' || offerLetterSubmission.verificationStatus === 'Rejected'
+                          ? 'bi-exclamation-triangle-fill text-danger'
+                          : 'bi-hourglass-split text-warning'
+                      }`}
+                    ></i>
+                    <div>
+                      <h6 className="fw-bold mb-1 text-dark">
+                        {offerLetterSubmission.status === 'Verified & Placed' || offerLetterSubmission.verificationStatus === 'Verified'
+                          ? 'Congratulations! Your Offer is Verified'
+                          : offerLetterSubmission.status === 'Rejected' || offerLetterSubmission.verificationStatus === 'Rejected'
+                          ? 'Offer Letter Verification Rejected'
+                          : 'Offer Letter Submitted & Under Review'}
+                      </h6>
+                      <p className="mb-0 small text-secondary">
+                        Submitted for{' '}
+                        <strong>
+                          {offerLetterSubmission.companyName} ({offerLetterSubmission.role || offerLetterSubmission.jobRole})
+                        </strong>{' '}
+                        • Type: <span className="badge bg-light text-dark border">{offerLetterSubmission.offerType}</span>{' '}
+                        • Package/Stipend: <strong>{offerLetterSubmission.ctcOrStipend || offerLetterSubmission.packageCTC || offerLetterSubmission.stipend || '—'}</strong>
+                      </p>
+                      {(offerLetterSubmission.verificationRemarks || offerLetterSubmission.remarks) && (
+                        <div className="small mt-2 p-2 rounded bg-white border">
+                          <strong>Placement Cell Remarks:</strong> {offerLetterSubmission.verificationRemarks || offerLetterSubmission.remarks}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    {offerLetterSubmission.offerLetterUrl && (
+                      <a
+                        href={offerLetterSubmission.offerLetterUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-sm btn-outline-dark"
+                      >
+                        <i className="bi bi-box-arrow-up-right me-1"></i> View Submitted File
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Form Card */}
+            <form onSubmit={handleSubmitOfferLetter}>
+              <div className="card border-0 shadow-sm rounded-4 mb-4">
+                <div className="card-header bg-white border-bottom p-3">
+                  <h6 className="fw-bold mb-0 text-dark d-flex align-items-center gap-2">
+                    <i className="bi bi-file-earmark-arrow-up-fill text-primary"></i>
+                    {offerLetterSubmission ? 'Update / Resubmit Offer Details' : 'Enter Offer Details'}
+                  </h6>
+                </div>
+                <div className="card-body p-4">
+                  <div className="row g-3">
+                    <div className="col-md-6">
+                      <label className="form-label small fw-semibold text-dark">Offer Type *</label>
+                      <select
+                        className="form-select"
+                        value={offerLetterData.offerType}
+                        onChange={(e) => setOfferLetterData({ ...offerLetterData, offerType: e.target.value })}
+                        required
+                      >
+                        <option value="Job Offer">Full-Time Job Offer (FTE)</option>
+                        <option value="Internship">Internship Only</option>
+                        <option value="Both">Internship + Full-Time Job (PPO / FTE)</option>
+                      </select>
+                    </div>
+
+                    <div className="col-md-6">
+                      <label className="form-label small fw-semibold text-dark">Company / Organization Name *</label>
+                      <input
+                        type="text"
+                        className="form-control"
+                        placeholder="e.g. Google, Microsoft, Zoho, TCS"
+                        value={offerLetterData.companyName}
+                        onChange={(e) => setOfferLetterData({ ...offerLetterData, companyName: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="col-md-6">
+                      <label className="form-label small fw-semibold text-dark">Designation / Role *</label>
+                      <input
+                        type="text"
+                        className="form-control"
+                        placeholder="e.g. Associate Software Engineer / Frontend Intern"
+                        value={offerLetterData.role}
+                        onChange={(e) => setOfferLetterData({ ...offerLetterData, role: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="col-md-6">
+                      <label className="form-label small fw-semibold text-dark">CTC / Monthly Stipend *</label>
+                      <input
+                        type="text"
+                        className="form-control"
+                        placeholder="e.g. 8.5 LPA or ₹30,000 / month"
+                        value={offerLetterData.ctcOrStipend}
+                        onChange={(e) => setOfferLetterData({ ...offerLetterData, ctcOrStipend: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="col-md-6">
+                      <label className="form-label small fw-semibold text-dark">Tentative Joining / Start Date</label>
+                      <input
+                        type="date"
+                        className="form-control"
+                        value={offerLetterData.joiningDate}
+                        onChange={(e) => setOfferLetterData({ ...offerLetterData, joiningDate: e.target.value })}
+                      />
+                    </div>
+
+                    {(offerLetterData.offerType === 'Internship' || offerLetterData.offerType === 'Both') && (
+                      <>
+                        <div className="col-md-6">
+                          <label className="form-label small fw-semibold text-dark">Internship Start Date *</label>
+                          <input
+                            type="date"
+                            className="form-control"
+                            required
+                            value={offerLetterData.internshipStartDate}
+                            onChange={(e) => setOfferLetterData({ ...offerLetterData, internshipStartDate: e.target.value })}
+                          />
+                        </div>
+                        <div className="col-md-6">
+                          <label className="form-label small fw-semibold text-dark">Internship Duration (in Months) *</label>
+                          <input
+                            type="number"
+                            min="1"
+                            max="24"
+                            required
+                            className="form-control"
+                            placeholder="e.g. 6"
+                            value={offerLetterData.durationMonths}
+                            onChange={(e) => setOfferLetterData({ ...offerLetterData, durationMonths: e.target.value })}
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    <div className="col-12">
+                      <label className="form-label small fw-semibold text-dark">
+                        Offer Letter Document Link / Cloud Drive URL *
+                      </label>
+                      <input
+                        type="url"
+                        className="form-control"
+                        placeholder="https://drive.google.com/... or cloud document link"
+                        value={offerLetterData.offerLetterUrl}
+                        onChange={(e) => setOfferLetterData({ ...offerLetterData, offerLetterUrl: e.target.value })}
+                        required
+                      />
+                      <small className="text-muted">
+                        Please upload your offer letter (PDF) to Google Drive / OneDrive, set access to "Anyone with the link can view", and paste the link here.
+                      </small>
+                    </div>
+
+                    {/* Custom fields configured by placement cell */}
+                    {Array.isArray(offerLetterForm?.customFields) &&
+                      offerLetterForm.customFields.map((cf, idx) => (
+                        <div className="col-md-6" key={cf.fieldId || idx}>
+                          <label className="form-label small fw-semibold text-dark">
+                            {cf.fieldLabel} {cf.isRequired && <span className="text-danger">*</span>}
+                          </label>
+                          {cf.fieldType === 'select' ? (
+                            <select
+                              className="form-select"
+                              required={cf.isRequired}
+                              value={offerLetterData.customFieldResponses?.[cf.fieldLabel] || ''}
+                              onChange={(e) =>
+                                setOfferLetterData({
+                                  ...offerLetterData,
+                                  customFieldResponses: {
+                                    ...offerLetterData.customFieldResponses,
+                                    [cf.fieldLabel]: e.target.value,
+                                  },
+                                })
+                              }
+                            >
+                              <option value="">-- Select Option --</option>
+                              {(cf.options || []).map((opt, oIdx) => (
+                                <option key={oIdx} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : cf.fieldType === 'textarea' ? (
+                            <textarea
+                              className="form-control"
+                              rows={2}
+                              required={cf.isRequired}
+                              value={offerLetterData.customFieldResponses?.[cf.fieldLabel] || ''}
+                              onChange={(e) =>
+                                setOfferLetterData({
+                                  ...offerLetterData,
+                                  customFieldResponses: {
+                                    ...offerLetterData.customFieldResponses,
+                                    [cf.fieldLabel]: e.target.value,
+                                  },
+                                })
+                              }
+                            />
+                          ) : (
+                            <input
+                              type={cf.fieldType || 'text'}
+                              className="form-control"
+                              required={cf.isRequired}
+                              value={offerLetterData.customFieldResponses?.[cf.fieldLabel] || ''}
+                              onChange={(e) =>
+                                setOfferLetterData({
+                                  ...offerLetterData,
+                                  customFieldResponses: {
+                                    ...offerLetterData.customFieldResponses,
+                                    [cf.fieldLabel]: e.target.value,
+                                  },
+                                })
+                              }
+                            />
+                          )}
+                        </div>
+                      ))}
+
+                    <div className="col-12">
+                      <label className="form-label small fw-semibold text-dark">Additional Notes / Remarks</label>
+                      <textarea
+                        className="form-control"
+                        rows={2}
+                        placeholder="Mention any conditions, bond period, or special comments..."
+                        value={offerLetterData.remarks}
+                        onChange={(e) => setOfferLetterData({ ...offerLetterData, remarks: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="card-footer bg-light p-3 d-flex justify-content-between align-items-center">
+                  <div className="text-muted small">
+                    <i className="bi bi-shield-check text-success me-1"></i>
+                    All uploaded offer letters are verified strictly by the institutional placement cell.
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-success fw-semibold px-4 py-2 shadow-sm d-flex align-items-center gap-2"
+                    disabled={submittingOfferLetter}
+                  >
+                    {submittingOfferLetter ? (
+                      <>
+                        <span className="spinner-border spinner-border-sm" role="status"></span>
+                        <span>Submitting...</span>
+                      </>
+                    ) : (
+                      <>
+                        <i className="bi bi-cloud-arrow-up-fill"></i>
+                        <span>{offerLetterSubmission ? 'Update Offer Details' : 'Submit Offer Letter'}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            {/* Post-Internship Conversion & Next-Step Tracking */}
+            {offerLetterSubmission &&
+              (offerLetterSubmission.offerType === 'Internship' ||
+                offerLetterSubmission.offerType === 'Both' ||
+                offerLetterSubmission.conversionStatus) && (
+                <div className="card border-0 shadow-sm rounded-4 mb-4 border-start border-4 border-primary">
+                  <div className="card-header bg-white border-bottom p-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <div>
+                      <h6 className="fw-bold mb-0 text-dark d-flex align-items-center gap-2">
+                        <i className="bi bi-arrow-repeat text-primary"></i>
+                        Post-Internship Conversion & Next-Step Status
+                      </h6>
+                      <small className="text-muted">
+                        Duration: {offerLetterSubmission.durationMonths || offerLetterSubmission.internshipDuration || '—'} months
+                        {offerLetterSubmission.internshipEndDate &&
+                          ` • Expected Completion: ${new Date(offerLetterSubmission.internshipEndDate).toLocaleDateString()}`}
+                      </small>
+                    </div>
+                    <div className="d-flex align-items-center gap-2">
+                      {offerLetterSubmission.conversionStatus && (
+                        <span
+                          className={`badge ${
+                            offerLetterSubmission.conversionStatus === 'Converted' ? 'bg-success' : 'bg-info text-dark'
+                          }`}
+                        >
+                          {offerLetterSubmission.conversionStatus}
+                          {offerLetterSubmission.postInternshipOutcome?.currentActivity
+                            ? ` • ${offerLetterSubmission.postInternshipOutcome.currentActivity}`
+                            : ''}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline-primary fw-semibold"
+                        onClick={() => setShowConversionForm((prev) => !prev)}
+                      >
+                        {showConversionForm ? 'Hide Conversion Form' : offerLetterSubmission.conversionStatus ? 'Update Outcome' : 'Report Conversion Status'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {(showConversionForm ||
+                    (!offerLetterSubmission.conversionStatus &&
+                      offerLetterSubmission.internshipEndDate &&
+                      new Date(offerLetterSubmission.internshipEndDate) <= new Date())) && (
+                    <form onSubmit={handleSubmitConversion} className="card-body p-4 bg-light bg-opacity-50">
+                      <div className="alert alert-info py-2 small mb-3">
+                        <i className="bi bi-info-circle-fill me-1"></i>
+                        Let the Placement Cell know whether your internship converted to a Full-Time offer, or what path you are currently pursuing.
+                      </div>
+
+                      <div className="mb-3">
+                        <label className="form-label small fw-bold text-dark">Did your internship convert into a Full-Time Offer? *</label>
+                        <div className="d-flex gap-3">
+                          <div className="form-check">
+                            <input
+                              className="form-check-input"
+                              type="radio"
+                              name="conversionStatus"
+                              id="convYes"
+                              checked={conversionForm.conversionStatus === 'Converted'}
+                              onChange={() => setConversionForm({ ...conversionForm, conversionStatus: 'Converted' })}
+                            />
+                            <label className="form-check-label fw-semibold text-success" htmlFor="convYes">
+                              Yes — Converted to Full-Time (PPO / FTE)
+                            </label>
+                          </div>
+                          <div className="form-check">
+                            <input
+                              className="form-check-input"
+                              type="radio"
+                              name="conversionStatus"
+                              id="convNo"
+                              checked={conversionForm.conversionStatus === 'Not Converted'}
+                              onChange={() => setConversionForm({ ...conversionForm, conversionStatus: 'Not Converted' })}
+                            />
+                            <label className="form-check-label fw-semibold text-secondary" htmlFor="convNo">
+                              No — Not Converted
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+
+                      {conversionForm.conversionStatus === 'Converted' ? (
+                        <div className="row g-3 bg-white p-3 rounded border">
+                          <div className="col-md-6">
+                            <label className="form-label small fw-semibold">Full-Time Role / Designation *</label>
+                            <input
+                              type="text"
+                              className="form-control form-control-sm"
+                              required
+                              placeholder="e.g. Software Development Engineer - I"
+                              value={conversionForm.fteRole}
+                              onChange={(e) => setConversionForm({ ...conversionForm, fteRole: e.target.value })}
+                            />
+                          </div>
+                          <div className="col-md-6">
+                            <label className="form-label small fw-semibold">Full-Time CTC (LPA) *</label>
+                            <input
+                              type="text"
+                              className="form-control form-control-sm"
+                              required
+                              placeholder="e.g. 12 LPA"
+                              value={conversionForm.fteCtc}
+                              onChange={(e) => setConversionForm({ ...conversionForm, fteCtc: e.target.value })}
+                            />
+                          </div>
+                          <div className="col-md-6">
+                            <label className="form-label small fw-semibold">FTE Joining Date</label>
+                            <input
+                              type="date"
+                              className="form-control form-control-sm"
+                              value={conversionForm.fteJoiningDate}
+                              onChange={(e) => setConversionForm({ ...conversionForm, fteJoiningDate: e.target.value })}
+                            />
+                          </div>
+                          <div className="col-md-6">
+                            <label className="form-label small fw-semibold">Upload / Link Full-Time Offer Letter URL *</label>
+                            <input
+                              type="url"
+                              className="form-control form-control-sm"
+                              required
+                              placeholder="https://drive.google.com/..."
+                              value={conversionForm.fteOfferLetterUrl}
+                              onChange={(e) => setConversionForm({ ...conversionForm, fteOfferLetterUrl: e.target.value })}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="bg-white p-3 rounded border">
+                          <div className="mb-3">
+                            <label className="form-label small fw-bold text-dark">What are you currently doing? *</label>
+                            <select
+                              className="form-select form-select-sm"
+                              value={conversionForm.currentActivity}
+                              onChange={(e) => setConversionForm({ ...conversionForm, currentActivity: e.target.value })}
+                            >
+                              <option value="Certifications for Upskilling">Certifications for Upskilling</option>
+                              <option value="Different Company Job">Different Company Job</option>
+                              <option value="Career Break">Career Break</option>
+                              <option value="Higher Studies">Higher Studies</option>
+                              <option value="Government Exam Prep / Join">Government Exam Prep / Join</option>
+                            </select>
+                          </div>
+
+                          {conversionForm.currentActivity === 'Certifications for Upskilling' && (
+                            <div className="row g-2">
+                              <div className="col-md-6">
+                                <label className="form-label small fw-semibold">Certification Name *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  placeholder="e.g. AWS Solutions Architect"
+                                  value={conversionForm.postInternshipDetails.certificationName}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, certificationName: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-6">
+                                <label className="form-label small fw-semibold">Platform / Issuing Body *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  placeholder="e.g. AWS, Coursera, NPTEL"
+                                  value={conversionForm.postInternshipDetails.provider}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, provider: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-12">
+                                <label className="form-label small fw-semibold">Expected Completion / Credential Link</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  value={conversionForm.postInternshipDetails.completionTarget}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, completionTarget: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {conversionForm.currentActivity === 'Different Company Job' && (
+                            <div className="row g-2">
+                              <div className="col-md-6">
+                                <label className="form-label small fw-semibold">New Company Name *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  value={conversionForm.postInternshipDetails.companyName}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, companyName: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-6">
+                                <label className="form-label small fw-semibold">Role / Designation *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  value={conversionForm.postInternshipDetails.jobRole}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, jobRole: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-4">
+                                <label className="form-label small fw-semibold">CTC</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  placeholder="e.g. 6.5 LPA"
+                                  value={conversionForm.postInternshipDetails.ctc}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, ctc: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-4">
+                                <label className="form-label small fw-semibold">Joining Date</label>
+                                <input
+                                  type="date"
+                                  className="form-control form-control-sm"
+                                  value={conversionForm.postInternshipDetails.joiningDate}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, joiningDate: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-4">
+                                <label className="form-label small fw-semibold">Offer Letter Link</label>
+                                <input
+                                  type="url"
+                                  className="form-control form-control-sm"
+                                  value={conversionForm.postInternshipDetails.offerLetterUrl}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, offerLetterUrl: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {conversionForm.currentActivity === 'Career Break' && (
+                            <div className="row g-2">
+                              <div className="col-md-8">
+                                <label className="form-label small fw-semibold">Reason / Focus Area *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  placeholder="e.g. Health, Family, Personal skill preparation"
+                                  value={conversionForm.postInternshipDetails.breakReason}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, breakReason: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-4">
+                                <label className="form-label small fw-semibold">Expected Return Date</label>
+                                <input
+                                  type="date"
+                                  className="form-control form-control-sm"
+                                  value={conversionForm.postInternshipDetails.expectedResumeDate}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, expectedResumeDate: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {conversionForm.currentActivity === 'Higher Studies' && (
+                            <div className="row g-2">
+                              <div className="col-md-5">
+                                <label className="form-label small fw-semibold">University / Institution *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  value={conversionForm.postInternshipDetails.universityName}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, universityName: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-4">
+                                <label className="form-label small fw-semibold">Degree / Program *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  placeholder="e.g. M.Tech / MS CS / MBA"
+                                  value={conversionForm.postInternshipDetails.programDegree}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, programDegree: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-3">
+                                <label className="form-label small fw-semibold">Country</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  placeholder="India / USA / etc."
+                                  value={conversionForm.postInternshipDetails.country}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, country: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {conversionForm.currentActivity === 'Government Exam Prep / Join' && (
+                            <div className="row g-2">
+                              <div className="col-md-6">
+                                <label className="form-label small fw-semibold">Exam / Organization Name *</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  required
+                                  placeholder="e.g. UPSC, GATE PSU, SSC CGL, Banking"
+                                  value={conversionForm.postInternshipDetails.examName}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, examName: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-3">
+                                <label className="form-label small fw-semibold">Target / Joining Year</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  placeholder="e.g. 2027"
+                                  value={conversionForm.postInternshipDetails.targetYear}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, targetYear: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="col-md-3">
+                                <label className="form-label small fw-semibold">Current Status</label>
+                                <input
+                                  type="text"
+                                  className="form-control form-control-sm"
+                                  placeholder="Preparing / Joined"
+                                  value={conversionForm.postInternshipDetails.statusNote}
+                                  onChange={(e) =>
+                                    setConversionForm({
+                                      ...conversionForm,
+                                      postInternshipDetails: { ...conversionForm.postInternshipDetails, statusNote: e.target.value },
+                                    })
+                                  }
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="text-end mt-3">
+                        <button type="submit" className="btn btn-primary btn-sm fw-bold px-4" disabled={submittingConversion}>
+                          {submittingConversion ? 'Saving...' : 'Save Conversion / Current Status'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB: PLACEMENT VOLUNTEER DUTY (Round Tracking Only) */}
+        {/* ========================================================================= */}
+        {activeTab === 'volunteer' && (
+          <div className="container-fluid px-0">
+            <div className="card border-0 shadow-sm rounded-3 mb-4">
+              <div className="card-header bg-white border-bottom p-3 d-flex justify-content-between align-items-center">
+                <div>
+                  <h5 className="fw-bold mb-0 text-dark">
+                    <i className="bi bi-person-check-fill text-primary me-2"></i>
+                    Placement Volunteer Assignments — Round-Level Evaluation Only
+                  </h5>
+                  <small className="text-muted">
+                    You have been authorized by the Placement Cell to update round clearances for the assigned drive(s) below.
+                  </small>
+                </div>
+              </div>
+              <div className="card-body p-3">
+                {(drivesData.volunteerDrives || []).length === 0 ? (
+                  <div className="text-center text-muted py-4">No volunteer drive assignments active.</div>
+                ) : (
+                  <div className="row g-3">
+                    {drivesData.volunteerDrives.map((vd) => (
+                      <div key={vd._id} className="col-md-6 col-lg-4">
+                        <div className="card h-100 border rounded-3 shadow-sm">
+                          <div className="card-body p-3 d-flex flex-column justify-content-between">
+                            <div>
+                              <div className="d-flex justify-content-between align-items-start mb-2">
+                                <h6 className="fw-bold text-dark mb-0">{vd.companyName}</h6>
+                                <span className="badge bg-info-subtle text-info border border-info-subtle">
+                                  {(vd.rounds || []).length} Rounds
+                                </span>
+                              </div>
+                              <div className="small text-muted mb-2">
+                                {vd.jobLocation || 'On-Campus'} • {(vd.optInStudents || []).length} Opted Candidates
+                              </div>
+                            </div>
+                            <button
+                              className="btn btn-primary btn-sm fw-semibold w-100 mt-2"
+                              onClick={() => handleOpenVolunteerEvaluator(vd)}
+                            >
+                              <i className="bi bi-clipboard2-check me-1"></i> Track Round Clearances
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {volunteerEvalDrive && (
+              <div className="card border-0 shadow-sm rounded-3">
+                <div className="card-header bg-dark text-white p-3 d-flex justify-content-between align-items-center">
+                  <div>
+                    <h6 className="fw-bold mb-0">
+                      Round Evaluator: {volunteerEvalDrive.companyName} (Volunteer Access)
+                    </h6>
+                    <small className="text-white-50">
+                      Only candidates who cleared previous rounds are listed in subsequent rounds.
+                    </small>
+                  </div>
+                  <button className="btn btn-sm btn-outline-light" onClick={() => setVolunteerEvalDrive(null)}>
+                    Close Evaluator
+                  </button>
+                </div>
+                <div className="card-body p-3">
+                  {loadingVolunteerEval ? (
+                    <div className="text-center py-4">Loading round evaluations...</div>
+                  ) : (
+                    <>
+                      <div className="d-flex flex-wrap gap-2 mb-3">
+                        {(volunteerEvalRounds || []).map((r) => (
+                          <button
+                            key={r.roundNumber}
+                            className={`btn btn-sm fw-semibold ${
+                              volunteerActiveRound === r.roundNumber ? 'btn-primary' : 'btn-outline-secondary'
+                            }`}
+                            onClick={() => {
+                              setVolunteerActiveRound(r.roundNumber);
+                              setVolunteerSelectedIds([]);
+                            }}
+                          >
+                            R{r.roundNumber}: {r.roundName}
+                          </button>
+                        ))}
+                      </div>
+
+                      {(() => {
+                        const filteredCandidates = volunteerEvalData.filter((ev) => {
+                          if (volunteerActiveRound <= 1) return true;
+                          const rounds = ev.rounds || ev.roundProgress || [];
+                          for (let rn = 1; rn < volunteerActiveRound; rn++) {
+                            const prev = rounds.find((p) => Number(p.roundNumber) === rn);
+                            if (!prev || (prev.status !== 'Cleared' && prev.status !== 'Passed')) return false;
+                          }
+                          return true;
+                        });
+
+                        return (
+                          <>
+                            <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 bg-light p-2 rounded border">
+                              <div className="small fw-semibold">
+                                Showing {filteredCandidates.length} eligible candidate(s) for Round {volunteerActiveRound}
+                              </div>
+                              {volunteerSelectedIds.length > 0 && (
+                                <div className="d-flex gap-2">
+                                  <button className="btn btn-xs btn-success fw-semibold px-2 py-1" onClick={() => handleVolunteerBulkUpdate('Passed')}>
+                                    Mark Selected Cleared ({volunteerSelectedIds.length})
+                                  </button>
+                                  <button className="btn btn-xs btn-danger fw-semibold px-2 py-1" onClick={() => handleVolunteerBulkUpdate('Failed')}>
+                                    Mark Selected Failed ({volunteerSelectedIds.length})
+                                  </button>
+                                  <button className="btn btn-xs btn-secondary fw-semibold px-2 py-1" onClick={() => handleVolunteerBulkUpdate('Absent')}>
+                                    Absent
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="table-responsive">
+                              <table className="table table-hover align-middle small">
+                                <thead className="table-light">
+                                  <tr>
+                                    <th style={{ width: '36px' }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={
+                                          filteredCandidates.length > 0 &&
+                                          filteredCandidates.every((c) => volunteerSelectedIds.includes(c.studentId))
+                                        }
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            setVolunteerSelectedIds(filteredCandidates.map((c) => c.studentId));
+                                          } else {
+                                            setVolunteerSelectedIds([]);
+                                          }
+                                        }}
+                                      />
+                                    </th>
+                                    <th>Roll No</th>
+                                    <th>Student Name</th>
+                                    <th>Dept</th>
+                                    <th>Round {volunteerActiveRound} Status</th>
+                                    <th className="text-end">Quick Mark</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {filteredCandidates.length === 0 ? (
+                                    <tr>
+                                      <td colSpan="6" className="text-center text-muted py-4">
+                                        No candidates qualified for Round {volunteerActiveRound} yet.
+                                      </td>
+                                    </tr>
+                                  ) : (
+                                    filteredCandidates.map((ev) => {
+                                      const curr = (ev.rounds || ev.roundProgress || []).find((p) => Number(p.roundNumber) === volunteerActiveRound);
+                                      const st = curr?.status || 'Pending';
+                                      return (
+                                        <tr key={ev.studentId}>
+                                          <td>
+                                            <input
+                                              type="checkbox"
+                                              checked={volunteerSelectedIds.includes(ev.studentId)}
+                                              onChange={(e) => {
+                                                if (e.target.checked) {
+                                                  setVolunteerSelectedIds((prev) => [...prev, ev.studentId]);
+                                                } else {
+                                                  setVolunteerSelectedIds((prev) => prev.filter((x) => x !== ev.studentId));
+                                                }
+                                              }}
+                                            />
+                                          </td>
+                                          <td className="font-monospace fw-bold">{ev.rollNumber}</td>
+                                          <td className="fw-semibold">{ev.studentName || ev.name}</td>
+                                          <td>{ev.department}</td>
+                                          <td>
+                                            <span
+                                              className={`badge ${
+                                                st === 'Cleared' || st === 'Passed'
+                                                  ? 'bg-success'
+                                                  : st === 'Failed'
+                                                  ? 'bg-danger'
+                                                  : st === 'Absent'
+                                                  ? 'bg-secondary'
+                                                  : 'bg-warning text-dark'
+                                              }`}
+                                            >
+                                              {st === 'Passed' ? 'Cleared' : st}
+                                            </span>
+                                          </td>
+                                          <td className="text-end">
+                                            <div className="btn-group btn-group-sm">
+                                              <button
+                                                className={`btn ${st === 'Cleared' || st === 'Passed' ? 'btn-success' : 'btn-outline-success'}`}
+                                                onClick={() => handleVolunteerRoundUpdate(ev.studentId, volunteerActiveRound, 'Passed')}
+                                              >
+                                                Cleared
+                                              </button>
+                                              <button
+                                                className={`btn ${st === 'Failed' ? 'btn-danger' : 'btn-outline-danger'}`}
+                                                onClick={() => handleVolunteerRoundUpdate(ev.studentId, volunteerActiveRound, 'Failed')}
+                                              >
+                                                Failed
+                                              </button>
+                                              <button
+                                                className={`btn ${st === 'Absent' ? 'btn-secondary' : 'btn-outline-secondary'}`}
+                                                onClick={() => handleVolunteerRoundUpdate(ev.studentId, volunteerActiveRound, 'Absent')}
+                                              >
+                                                Absent
+                                              </button>
+                                            </div>
+                                          </td>
+                                        </tr>
+                                      );
+                                    })
+                                  )}
+                                </tbody>
+                              </table>
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         )}

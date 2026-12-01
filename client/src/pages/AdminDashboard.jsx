@@ -16,6 +16,7 @@ import {
 import { Bar, Doughnut, Line } from 'react-chartjs-2';
 import { adminAPI, ticketAPI } from '../services/api';
 import Navbar from '../components/Navbar';
+import DepartmentDropdown from '../components/DepartmentDropdown';
 
 ChartJS.register(
   CategoryScale,
@@ -35,7 +36,7 @@ export default function AdminDashboard({ user }) {
   const [statsLoading, setStatsLoading] = useState(false);
 
   // Dashboard Filters
-  const [dashboardDept, setDashboardDept] = useState('all');
+  const [dashboardDept, setDashboardDept] = useState([]);
   const [dashboardStartDate, setDashboardStartDate] = useState('');
   const [dashboardEndDate, setDashboardEndDate] = useState('');
 
@@ -44,7 +45,7 @@ export default function AdminDashboard({ user }) {
   const [staffLoading, setStaffLoading] = useState(false);
   const [staffSearch, setStaffSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
-  const [deptFilter, setDeptFilter] = useState('');
+  const [deptFilter, setDeptFilter] = useState([]);
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
@@ -97,12 +98,15 @@ export default function AdminDashboard({ user }) {
   const [templatesGrouped, setTemplatesGrouped] = useState({});
   const [templatesLoading, setTemplatesLoading] = useState(false);
   const [showAddFieldModal, setShowAddFieldModal] = useState(false);
+  const [editingField, setEditingField] = useState(null);
   const [newFieldData, setNewFieldData] = useState({
     fieldKey: '',
     fieldName: '',
     category: 'student_profile',
     fieldType: 'text',
+    optionsText: '',
     isRequired: false,
+    isActive: true,
     description: '',
   });
   const [newSemNumber, setNewSemNumber] = useState(5);
@@ -112,8 +116,11 @@ export default function AdminDashboard({ user }) {
   const loadStats = async () => {
     setStatsLoading(true);
     try {
+      const deptQuery = Array.isArray(dashboardDept) && dashboardDept.length > 0
+        ? dashboardDept.join(',')
+        : dashboardDept || 'all';
       const params = {
-        department: dashboardDept,
+        department: deptQuery,
         startDate: dashboardStartDate,
         endDate: dashboardEndDate,
       };
@@ -132,10 +139,13 @@ export default function AdminDashboard({ user }) {
   const loadStaff = async () => {
     setStaffLoading(true);
     try {
+      const deptQuery = Array.isArray(deptFilter) && deptFilter.length > 0
+        ? deptFilter.join(',')
+        : deptFilter || '';
       const res = await adminAPI.getUsers({
         search: staffSearch,
         role: roleFilter,
-        department: deptFilter,
+        department: deptQuery,
       });
       if (res.data.success) {
         setStaffList(res.data.users);
@@ -183,8 +193,10 @@ export default function AdminDashboard({ user }) {
         search: ticketSearch,
       });
       if (res.data.success) {
-        setTicketsList(res.data.tickets);
-        setTicketCounts(res.data.counts);
+        setTicketsList(res.data.tickets || []);
+        if (res.data.counts) {
+          setTicketCounts(res.data.counts);
+        }
       }
     } catch (err) {
       console.error('Failed to load tickets:', err);
@@ -210,11 +222,6 @@ export default function AdminDashboard({ user }) {
   };
 
   useEffect(() => {
-    loadStats();
-    loadStaff();
-  }, []);
-
-  useEffect(() => {
     if (activeTab === 'overview') loadStats();
     if (activeTab === 'staff') loadStaff();
     if (activeTab === 'logs') loadLogs(logPage);
@@ -228,9 +235,15 @@ export default function AdminDashboard({ user }) {
     if (!ticketReplyText.trim() || !selectedTicket) return;
     setSendingTicketReply(true);
     try {
-      const res = await ticketAPI.replyTicket(selectedTicket._id, { content: ticketReplyText.trim() });
+      const ticketId = selectedTicket._id || selectedTicket.id;
+      const res = await ticketAPI.replyTicket(ticketId, { content: ticketReplyText.trim() });
       if (res.data.success) {
-        setSelectedTicket(res.data.ticket);
+        setSelectedTicket((prev) => ({
+          ...prev,
+          ...res.data.ticket,
+          _id: res.data.ticket?._id || res.data.ticket?.id || prev?._id,
+          raisedBy: res.data.ticket?.raisedBy || prev?.raisedBy || { name: 'Institutional User', role: 'User' },
+        }));
         setTicketReplyText('');
         loadTickets();
         Swal.fire({
@@ -251,10 +264,16 @@ export default function AdminDashboard({ user }) {
   // Update ticket status
   const handleUpdateTicketStatus = async (ticketId, newStatus) => {
     try {
-      const res = await ticketAPI.updateStatus(ticketId, { status: newStatus });
+      const targetId = ticketId || selectedTicket?._id || selectedTicket?.id;
+      const res = await ticketAPI.updateStatus(targetId, { status: newStatus });
       if (res.data.success) {
-        if (selectedTicket && selectedTicket._id === ticketId) {
-          setSelectedTicket(res.data.ticket);
+        if (selectedTicket && (selectedTicket._id === targetId || selectedTicket.id === targetId)) {
+          setSelectedTicket((prev) => ({
+            ...prev,
+            ...res.data.ticket,
+            _id: res.data.ticket?._id || res.data.ticket?.id || prev?._id,
+            raisedBy: res.data.ticket?.raisedBy || prev?.raisedBy || { name: 'Institutional User', role: 'User' },
+          }));
         }
         loadTickets();
         Swal.fire({
@@ -270,27 +289,59 @@ export default function AdminDashboard({ user }) {
     }
   };
 
-  // Create new template field
-  const handleCreateTemplate = async (e) => {
+  // Create or update template field
+  const handleSaveTemplate = async (e) => {
     e.preventDefault();
     try {
-      const res = await adminAPI.createTemplate(newFieldData);
+      const parsedOptions = newFieldData.fieldType === 'select' && newFieldData.optionsText
+        ? newFieldData.optionsText.split(',').map((o) => o.trim()).filter(Boolean)
+        : [];
+      const payload = {
+        ...newFieldData,
+        options: parsedOptions,
+      };
+      delete payload.optionsText;
+
+      let res;
+      if (editingField) {
+        res = await adminAPI.updateTemplate(editingField._id || editingField.id, payload);
+      } else {
+        res = await adminAPI.createTemplate(payload);
+      }
       if (res.data.success) {
         setShowAddFieldModal(false);
+        setEditingField(null);
         setNewFieldData({
           fieldKey: '',
           fieldName: '',
           category: 'student_profile',
           fieldType: 'text',
+          optionsText: '',
           isRequired: false,
+          isActive: true,
           description: '',
         });
         loadTemplates();
         Swal.fire('Success', res.data.message, 'success');
       }
     } catch (err) {
-      Swal.fire('Error', err.response?.data?.message || 'Failed to create field', 'error');
+      Swal.fire('Error', err.response?.data?.message || 'Failed to save field', 'error');
     }
+  };
+
+  const handleOpenEditField = (f) => {
+    setEditingField(f);
+    setNewFieldData({
+      fieldKey: f.fieldKey || '',
+      fieldName: f.fieldName || '',
+      category: f.category || 'student_profile',
+      fieldType: f.fieldType || 'text',
+      optionsText: Array.isArray(f.options) ? f.options.join(', ') : '',
+      isRequired: Boolean(f.isRequired),
+      isActive: f.isActive !== undefined ? Boolean(f.isActive) : true,
+      description: f.description || '',
+    });
+    setShowAddFieldModal(true);
   };
 
   // Delete template field
@@ -593,22 +644,17 @@ export default function AdminDashboard({ user }) {
 
           {activeTab === 'overview' && (
             <div className="d-flex align-items-center gap-2">
-              <span className="small text-muted fw-semibold d-none d-md-inline">Filter Dashboard:</span>
-              <select
-                className="form-select form-select-sm"
-                style={{ width: '160px' }}
-                value={dashboardDept}
-                onChange={(e) => setDashboardDept(e.target.value)}
-              >
-                <option value="all">All Departments</option>
-                <option value="CSE">CSE</option>
-                <option value="ECE">ECE</option>
-                <option value="MECH">MECH</option>
-                <option value="IT">IT</option>
-                <option value="EEE">EEE</option>
-                <option value="CIVIL">CIVIL</option>
-              </select>
-              <button className="btn btn-sm btn-primary" onClick={loadStats}>
+              <span className="small text-muted fw-semibold d-none d-md-inline text-nowrap">Filter Dept:</span>
+              <div style={{ width: '210px' }}>
+                <DepartmentDropdown
+                  mode="multi"
+                  selected={dashboardDept}
+                  onChange={(val) => setDashboardDept(val)}
+                  placeholder="All Departments"
+                  size="sm"
+                />
+              </div>
+              <button className="btn btn-sm btn-primary px-3 shadow-sm" onClick={loadStats}>
                 Apply
               </button>
             </div>
@@ -801,23 +847,18 @@ export default function AdminDashboard({ user }) {
                     <option value="">All Roles</option>
                     <option value="placement_officer">Placement Officers</option>
                     <option value="department_coordinator">Department Coordinators</option>
+                    <option value="mentor">Faculty Mentors</option>
                   </select>
                 </div>
 
-                <div className="col-6 col-md-2">
-                  <select
-                    className="form-select form-select-sm"
-                    value={deptFilter}
-                    onChange={(e) => setDeptFilter(e.target.value)}
-                  >
-                    <option value="">All Departments</option>
-                    <option value="CSE">CSE</option>
-                    <option value="IT">IT</option>
-                    <option value="ECE">ECE</option>
-                    <option value="EEE">EEE</option>
-                    <option value="MECH">MECH</option>
-                    <option value="Placement Cell">Placement Cell</option>
-                  </select>
+                <div className="col-12 col-md-3">
+                  <DepartmentDropdown
+                    mode="multi"
+                    selected={deptFilter}
+                    onChange={(val) => setDeptFilter(val)}
+                    placeholder="All Departments"
+                    size="sm"
+                  />
                 </div>
 
                 <div className="col-6 col-md-2">
@@ -835,8 +876,8 @@ export default function AdminDashboard({ user }) {
                     onClick={() => {
                       setStaffSearch('');
                       setRoleFilter('');
-                      setDeptFilter('');
-                      loadStaff();
+                      setDeptFilter([]);
+                      setTimeout(() => loadStaff(), 0);
                     }}
                   >
                     Reset
@@ -875,8 +916,8 @@ export default function AdminDashboard({ user }) {
                           <div className="text-muted small">{u.email}</div>
                         </td>
                         <td>
-                          <span className={`badge ${u.role === 'placement_officer' ? 'badge-role-officer' : 'badge-role-coordinator'}`}>
-                            {u.role === 'placement_officer' ? 'Placement Officer' : 'Dept Coordinator'}
+                          <span className={`badge ${u.role === 'placement_officer' ? 'badge-role-officer' : u.role === 'mentor' ? 'bg-info-subtle text-info-emphasis border border-info-subtle' : 'badge-role-coordinator'}`}>
+                            {u.role === 'placement_officer' ? 'Placement Officer' : u.role === 'mentor' ? 'Faculty Mentor' : 'Dept Coordinator'}
                           </span>
                         </td>
                         <td><span className="fw-semibold text-secondary">{u.department || '—'}</span></td>
@@ -978,8 +1019,7 @@ export default function AdminDashboard({ user }) {
                     onChange={(e) => setLogIsError(e.target.value)}
                   >
                     <option value="">All Events</option>
-                    <option value="true">⚠️ Errors Only</option>
-                    <option value="false">Normal Events</option>
+                    <option value="true">Errors Only</option>
                   </select>
                 </div>
                 <div className="col-6 col-md-2">
@@ -1185,9 +1225,9 @@ export default function AdminDashboard({ user }) {
                             <div className="small text-muted text-truncate">{t.description}</div>
                           </td>
                           <td>
-                            <div className="fw-semibold small">{t.raisedBy.name}</div>
+                            <div className="fw-semibold small">{t.raisedBy?.name || 'Institutional User'}</div>
                             <div className="badge bg-light text-dark border font-monospace" style={{ fontSize: '10px' }}>
-                              {t.raisedBy.role.replace('_', ' ')}
+                              {(t.raisedBy?.role || 'user').replace('_', ' ')}
                             </div>
                           </td>
                           <td>
@@ -1267,77 +1307,100 @@ export default function AdminDashboard({ user }) {
                   <button className="btn btn-outline-secondary btn-sm" onClick={loadTemplates}>
                     <i className="bi bi-arrow-clockwise me-1"></i> Refresh
                   </button>
-                  <button className="btn btn-success btn-sm" onClick={() => setShowAddFieldModal(true)}>
+                  <button
+                    className="btn btn-success btn-sm"
+                    onClick={() => {
+                      setEditingField(null);
+                      setNewFieldData({
+                        fieldKey: '',
+                        fieldName: '',
+                        category: 'student_profile',
+                        fieldType: 'text',
+                        optionsText: '',
+                        isRequired: false,
+                        isActive: true,
+                        description: '',
+                      });
+                      setShowAddFieldModal(true);
+                    }}
+                  >
                     <i className="bi bi-plus-lg me-1"></i> Add New Field
                   </button>
                 </div>
               </div>
 
-              {/* Grouped Dynamic Fields */}
+              {/* Grouped Dynamic Fields across all categories */}
               <div className="p-3">
                 {templatesLoading ? (
                   <div className="text-center py-5 text-muted">Loading templates...</div>
                 ) : (
                   <div className="row g-4">
-                    {/* Category: Semester Academics */}
-                    <div className="col-12 col-md-6">
-                      <div className="border rounded p-3 bg-light h-100">
-                        <div className="d-flex justify-content-between align-items-center mb-3">
-                          <h6 className="fw-bold text-dark mb-0">
-                            <i className="bi bi-book-half text-primary me-2"></i> Semester Academic Slots
-                          </h6>
-                          <span className="badge bg-primary">{(templatesGrouped.semester_academics || []).length} Slots</span>
-                        </div>
-                        <ul className="list-group list-group-flush bg-transparent">
-                          {(templatesGrouped.semester_academics || []).map((f) => (
-                            <li key={f._id} className="list-group-item bg-transparent d-flex justify-content-between align-items-center px-0 py-2 border-bottom">
-                              <div>
-                                <span className="fw-semibold text-dark">{f.fieldName}</span>
-                                <span className="text-muted small font-monospace ms-2">({f.fieldKey})</span>
-                                <div><small className="text-muted">Type: {f.fieldType} | {f.isRequired ? 'Required' : 'Optional'}</small></div>
+                    {[
+                      { key: 'student_profile', title: 'Student Profile Fields & Templates', icon: 'bi-person-lines-fill text-success', badge: 'bg-success' },
+                      { key: 'semester_academics', title: 'Semester Academic Slots', icon: 'bi-book-half text-primary', badge: 'bg-primary' },
+                      { key: 'excel_export', title: 'Excel Export Customizer Fields', icon: 'bi-file-earmark-excel text-success', badge: 'bg-info text-dark' },
+                      { key: 'placement_requirement', title: 'Placement Requirements & Checks', icon: 'bi-briefcase-fill text-warning', badge: 'bg-warning text-dark' },
+                      { key: 'general', title: 'General Institutional Fields', icon: 'bi-sliders text-secondary', badge: 'bg-secondary' },
+                    ].map((cat) => {
+                      const items = templatesGrouped[cat.key] || [];
+                      return (
+                        <div key={cat.key} className="col-12 col-lg-6">
+                          <div className="border rounded-3 p-3 bg-light h-100 shadow-sm">
+                            <div className="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
+                              <h6 className="fw-bold text-dark mb-0">
+                                <i className={`bi ${cat.icon} me-2`}></i> {cat.title}
+                              </h6>
+                              <span className={`badge ${cat.badge}`}>{items.length} Fields</span>
+                            </div>
+                            {items.length === 0 ? (
+                              <div className="text-center py-3 text-muted small fst-italic">
+                                No custom fields configured in this category yet.
                               </div>
-                              <button
-                                className="btn btn-sm btn-outline-danger"
-                                onClick={() => handleDeleteTemplate(f._id, f.fieldName)}
-                                title="Delete field"
-                              >
-                                <i className="bi bi-trash"></i>
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    </div>
-
-                    {/* Category: Student Profile Details */}
-                    <div className="col-12 col-md-6">
-                      <div className="border rounded p-3 bg-light h-100">
-                        <div className="d-flex justify-content-between align-items-center mb-3">
-                          <h6 className="fw-bold text-dark mb-0">
-                            <i className="bi bi-person-lines-fill text-success me-2"></i> Student Profile Fields & Templates
-                          </h6>
-                          <span className="badge bg-success">{(templatesGrouped.student_profile || []).length} Fields</span>
+                            ) : (
+                              <ul className="list-group list-group-flush bg-transparent">
+                                {items.map((f) => (
+                                  <li key={f._id || f.id} className="list-group-item bg-white rounded border mb-2 p-2 d-flex justify-content-between align-items-start gap-2">
+                                    <div className="flex-grow-1">
+                                      <div className="d-flex align-items-center flex-wrap gap-2">
+                                        <span className="fw-bold text-dark small">{f.fieldName}</span>
+                                        <span className="text-muted font-monospace" style={{ fontSize: '0.72rem' }}>({f.fieldKey})</span>
+                                        {f.isRequired && <span className="badge bg-danger-subtle text-danger border border-danger-subtle" style={{ fontSize: '0.65rem' }}>Required</span>}
+                                        {f.isActive === false && <span className="badge bg-secondary" style={{ fontSize: '0.65rem' }}>Inactive</span>}
+                                      </div>
+                                      <div className="text-muted mt-1" style={{ fontSize: '0.75rem' }}>
+                                        Type: <strong className="text-dark">{f.fieldType}</strong>
+                                        {Array.isArray(f.options) && f.options.length > 0 && (
+                                          <span className="ms-2">• Options: <span className="text-dark">{f.options.join(', ')}</span></span>
+                                        )}
+                                      </div>
+                                      {f.description && (
+                                        <div className="text-secondary mt-1" style={{ fontSize: '0.72rem' }}>{f.description}</div>
+                                      )}
+                                    </div>
+                                    <div className="btn-group btn-group-sm flex-shrink-0">
+                                      <button
+                                        className="btn btn-outline-primary py-1 px-2"
+                                        onClick={() => handleOpenEditField(f)}
+                                        title="Edit field"
+                                      >
+                                        <i className="bi bi-pencil"></i>
+                                      </button>
+                                      <button
+                                        className="btn btn-outline-danger py-1 px-2"
+                                        onClick={() => handleDeleteTemplate(f._id || f.id, f.fieldName)}
+                                        title="Delete field"
+                                      >
+                                        <i className="bi bi-trash"></i>
+                                      </button>
+                                    </div>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
                         </div>
-                        <ul className="list-group list-group-flush bg-transparent">
-                          {(templatesGrouped.student_profile || []).map((f) => (
-                            <li key={f._id} className="list-group-item bg-transparent d-flex justify-content-between align-items-center px-0 py-2 border-bottom">
-                              <div>
-                                <span className="fw-semibold text-dark">{f.fieldName}</span>
-                                <span className="text-muted small font-monospace ms-2">({f.fieldKey})</span>
-                                <div><small className="text-muted">Type: {f.fieldType} | {f.isRequired ? 'Mandatory' : 'Optional'}</small></div>
-                              </div>
-                              <button
-                                className="btn btn-sm btn-outline-danger"
-                                onClick={() => handleDeleteTemplate(f._id, f.fieldName)}
-                                title="Delete field"
-                              >
-                                <i className="bi bi-trash"></i>
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1363,15 +1426,15 @@ export default function AdminDashboard({ user }) {
                 {/* Meta details */}
                 <div className="bg-light p-3 rounded mb-3 border">
                   <div className="row g-2 small">
-                    <div className="col-6 col-md-3"><strong>Raiser:</strong> {selectedTicket.raisedBy.name}</div>
-                    <div className="col-6 col-md-3"><strong>Role:</strong> {selectedTicket.raisedBy.role}</div>
+                    <div className="col-6 col-md-3"><strong>Raiser:</strong> {selectedTicket.raisedBy?.name || 'Institutional User'}</div>
+                    <div className="col-6 col-md-3"><strong>Role:</strong> {(selectedTicket.raisedBy?.role || 'user').replace('_', ' ')}</div>
                     <div className="col-6 col-md-3"><strong>Priority:</strong> {selectedTicket.priority}</div>
                     <div className="col-6 col-md-3">
                       <strong>Status:</strong>
                       <select
                         className="form-select form-select-sm mt-1"
                         value={selectedTicket.status}
-                        onChange={(e) => handleUpdateTicketStatus(selectedTicket._id, e.target.value)}
+                        onChange={(e) => handleUpdateTicketStatus(selectedTicket._id || selectedTicket.id, e.target.value)}
                       >
                         <option value="Open">Open</option>
                         <option value="In Progress">In Progress</option>
@@ -1433,16 +1496,25 @@ export default function AdminDashboard({ user }) {
         </div>
       )}
 
-      {/* MODAL: ADD DYNAMIC FIELD */}
+      {/* MODAL: ADD / EDIT DYNAMIC FIELD */}
       {showAddFieldModal && (
         <div className="modal fade show d-block" style={{ backgroundColor: 'rgba(0,0,0,0.5)' }}>
           <div className="modal-dialog modal-dialog-centered">
             <div className="modal-content shadow border-0">
-              <div className="modal-header bg-success text-white">
-                <h5 className="modal-title fw-bold">Add Dynamic Field / Template</h5>
-                <button type="button" className="btn-close btn-close-white" onClick={() => setShowAddFieldModal(false)}></button>
+              <div className={`modal-header text-white ${editingField ? 'bg-primary' : 'bg-success'}`}>
+                <h5 className="modal-title fw-bold">
+                  {editingField ? `Edit Dynamic Field: ${editingField.fieldName}` : 'Add Dynamic Field / Template'}
+                </h5>
+                <button
+                  type="button"
+                  className="btn-close btn-close-white"
+                  onClick={() => {
+                    setShowAddFieldModal(false);
+                    setEditingField(null);
+                  }}
+                ></button>
               </div>
-              <form onSubmit={handleCreateTemplate}>
+              <form onSubmit={handleSaveTemplate}>
                 <div className="modal-body p-4">
                   <div className="mb-3">
                     <label className="form-label small fw-semibold">Field Name *</label>
@@ -1453,7 +1525,7 @@ export default function AdminDashboard({ user }) {
                       value={newFieldData.fieldName}
                       onChange={(e) => {
                         const name = e.target.value;
-                        const key = name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+                        const key = editingField ? newFieldData.fieldKey : name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
                         setNewFieldData({ ...newFieldData, fieldName: name, fieldKey: key });
                       }}
                       required
@@ -1466,6 +1538,7 @@ export default function AdminDashboard({ user }) {
                       className="form-control font-monospace"
                       placeholder="e.g. aws_cert_id"
                       value={newFieldData.fieldKey}
+                      disabled={Boolean(editingField)}
                       onChange={(e) => setNewFieldData({ ...newFieldData, fieldKey: e.target.value })}
                       required
                     />
@@ -1499,17 +1572,45 @@ export default function AdminDashboard({ user }) {
                       <option value="file">File Upload / URL</option>
                     </select>
                   </div>
-                  <div className="mb-3 form-check">
-                    <input
-                      type="checkbox"
-                      className="form-check-input"
-                      id="fieldIsRequired"
-                      checked={newFieldData.isRequired}
-                      onChange={(e) => setNewFieldData({ ...newFieldData, isRequired: e.target.checked })}
-                    />
-                    <label className="form-check-label small fw-semibold" htmlFor="fieldIsRequired">
-                      Mandatory / Required Field
-                    </label>
+                  {newFieldData.fieldType === 'select' && (
+                    <div className="mb-3">
+                      <label className="form-label small fw-semibold">Dropdown Options (comma separated)</label>
+                      <input
+                        type="text"
+                        className="form-control"
+                        placeholder="e.g. Option 1, Option 2, Option 3"
+                        value={newFieldData.optionsText || ''}
+                        onChange={(e) => setNewFieldData({ ...newFieldData, optionsText: e.target.value })}
+                      />
+                    </div>
+                  )}
+                  <div className="d-flex gap-4 mb-3">
+                    <div className="form-check">
+                      <input
+                        type="checkbox"
+                        className="form-check-input"
+                        id="fieldIsRequired"
+                        checked={newFieldData.isRequired}
+                        onChange={(e) => setNewFieldData({ ...newFieldData, isRequired: e.target.checked })}
+                      />
+                      <label className="form-check-label small fw-semibold" htmlFor="fieldIsRequired">
+                        Mandatory / Required Field
+                      </label>
+                    </div>
+                    {editingField && (
+                      <div className="form-check">
+                        <input
+                          type="checkbox"
+                          className="form-check-input"
+                          id="fieldIsActive"
+                          checked={newFieldData.isActive}
+                          onChange={(e) => setNewFieldData({ ...newFieldData, isActive: e.target.checked })}
+                        />
+                        <label className="form-check-label small fw-semibold" htmlFor="fieldIsActive">
+                          Active / Visible
+                        </label>
+                      </div>
+                    )}
                   </div>
                   <div className="mb-3">
                     <label className="form-label small fw-semibold">Description / Instruction</label>
@@ -1523,11 +1624,18 @@ export default function AdminDashboard({ user }) {
                   </div>
                 </div>
                 <div className="modal-footer bg-light">
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowAddFieldModal(false)}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setShowAddFieldModal(false);
+                      setEditingField(null);
+                    }}
+                  >
                     Cancel
                   </button>
-                  <button type="submit" className="btn btn-success btn-sm">
-                    Create & Broadcast Notification
+                  <button type="submit" className={`btn btn-sm ${editingField ? 'btn-primary' : 'btn-success'}`}>
+                    {editingField ? 'Save Changes' : 'Create & Broadcast Notification'}
                   </button>
                 </div>
               </form>
@@ -1575,18 +1683,24 @@ export default function AdminDashboard({ user }) {
                       onChange={(e) => setFormData({ ...formData, role: e.target.value })}
                     >
                       <option value="department_coordinator">Department Coordinator</option>
+                      <option value="mentor">Faculty Mentor</option>
                       <option value="placement_officer">Placement Officer</option>
                     </select>
                   </div>
                   <div className="mb-3">
-                    <label className="form-label small fw-semibold">Department</label>
-                    <input
-                      type="text"
-                      className="form-control"
-                      placeholder="e.g. CSE, ECE, Placement Cell"
-                      value={formData.department}
-                      onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                    <label className="form-label small fw-semibold">
+                      Department <span className="text-danger">*</span>
+                    </label>
+                    <DepartmentDropdown
+                      mode="single"
+                      selected={formData.department}
+                      onChange={(val) => setFormData({ ...formData, department: val })}
+                      placeholder="Select Department..."
+                      size="md"
                     />
+                    <small className="text-muted d-block mt-1" style={{ fontSize: '0.75rem' }}>
+                      Select the verified institutional department.
+                    </small>
                   </div>
                 </div>
                 <div className="modal-footer bg-light">
@@ -1631,13 +1745,19 @@ export default function AdminDashboard({ user }) {
                     />
                   </div>
                   <div className="mb-3">
-                    <label className="form-label small fw-semibold">Department</label>
-                    <input
-                      type="text"
-                      className="form-control"
-                      value={formData.department}
-                      onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                    <label className="form-label small fw-semibold">
+                      Department <span className="text-danger">*</span>
+                    </label>
+                    <DepartmentDropdown
+                      mode="single"
+                      selected={formData.department}
+                      onChange={(val) => setFormData({ ...formData, department: val })}
+                      placeholder="Select Department..."
+                      size="md"
                     />
+                    <small className="text-muted d-block mt-1" style={{ fontSize: '0.75rem' }}>
+                      Select the verified institutional department.
+                    </small>
                   </div>
                 </div>
                 <div className="modal-footer bg-light">

@@ -227,27 +227,15 @@ export default function MentorDashboard({ user }) {
     }
   };
 
-  // Initial load
+  // Consolidated Tab & Scope Data Loader (avoids redundant mount requests)
   useEffect(() => {
-    loadAnalytics();
-    loadMentees(1);
-    loadRecipients();
-  }, [dept]);
-
-  // Tab change triggers
-  useEffect(() => {
-    if (activeTab === 'analytics') loadAnalytics();
+    if (activeTab === 'analytics') loadAnalytics({ scope: statsScope });
     if (activeTab === 'students') loadMentees(1);
     if (activeTab === 'communication') {
       loadMessages();
       loadRecipients();
     }
-  }, [activeTab]);
-
-  // Scope switcher trigger
-  useEffect(() => {
-    loadAnalytics({ scope: statsScope });
-  }, [statsScope]);
+  }, [activeTab, statsScope, dept]);
 
   // ------------------------------------------
   // COMMUNICATION ACTIONS

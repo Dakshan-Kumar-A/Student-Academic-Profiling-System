@@ -14,7 +14,7 @@ import {
   ArcElement,
 } from 'chart.js';
 import { Bar, Line, Doughnut } from 'react-chartjs-2';
-import { coordinatorAPI } from '../services/api';
+import { coordinatorAPI, excelAPI, triggerBlobDownload } from '../services/api';
 import Navbar from '../components/Navbar';
 import StudentProfileModal from '../components/StudentProfileModal';
 import CustomExcelExportModal from '../components/CustomExcelExportModal';
@@ -129,7 +129,9 @@ export default function CoordinatorDashboard({ user }) {
   const [bulkUploading, setBulkUploading] = useState(false);
   const [bulkResults, setBulkResults] = useState(null);
 
-  // Allocation State & Inline Filters (Requirement 2)
+  // Allocation State & Dedicated Roster (Requirement 2 & Unified Flow)
+  const [allocStudents, setAllocStudents] = useState([]);
+  const [loadingAllocStudents, setLoadingAllocStudents] = useState(false);
   const [selectedMentorForAllocation, setSelectedMentorForAllocation] = useState('');
   const [allocSearch, setAllocSearch] = useState('');
   const [allocSection, setAllocSection] = useState('all');
@@ -340,25 +342,51 @@ export default function CoordinatorDashboard({ user }) {
     }
   };
 
-  useEffect(() => {
-    loadAnalytics();
-    loadMentors();
-    loadStudents(1);
-  }, [dept]);
+  const loadAllocStudents = async (customFilters = null) => {
+    setLoadingAllocStudents(true);
+    try {
+      const filters = customFilters || {
+        search: allocSearch,
+        section: allocSection,
+        category: allocCategory,
+        mentorStatus: allocMentorStatus,
+      };
+      const params = {
+        department: dept,
+        limit: 200,
+        page: 1,
+      };
+      if (filters.search && filters.search.trim()) params.search = filters.search.trim();
+      if (filters.section && filters.section !== 'all') params.section = filters.section;
+      if (filters.category && filters.category !== 'all') params.studentCategory = filters.category;
+      if (filters.mentorStatus && filters.mentorStatus !== 'all') params.mentorStatus = filters.mentorStatus;
+
+      const res = await coordinatorAPI.getStudents(params);
+      if (res.data.success) {
+        setAllocStudents(res.data.students || []);
+      }
+    } catch (err) {
+      console.error('Failed to load students for allocation:', err);
+    } finally {
+      setLoadingAllocStudents(false);
+    }
+  };
 
   useEffect(() => {
-    if (activeTab === 'analytics') loadAnalytics();
-    if (activeTab === 'management') {
-      loadStudents(1);
+    if (activeTab === 'analytics') {
+      loadAnalytics();
+    } else if (activeTab === 'management') {
       loadMentors();
-    }
-    if (activeTab === 'communication') {
+      if (managementSubTab === 'students') loadStudents(1);
+      if (managementSubTab === 'allocation') loadAllocStudents();
+    } else if (activeTab === 'communication') {
       loadMessages();
       loadStudents(1);
       loadMentors();
+    } else if (activeTab === 'drives') {
+      loadDrives();
     }
-    if (activeTab === 'drives') loadDrives();
-  }, [activeTab]);
+  }, [activeTab, managementSubTab, dept]);
 
   // ------------------------------------------
   // ACTIONS: STUDENTS
@@ -395,11 +423,14 @@ export default function CoordinatorDashboard({ user }) {
     e.preventDefault();
     if (!editingStudent) return;
     try {
-      const res = await coordinatorAPI.updateStudent(editingStudent._id, studentForm);
+      const targetId = editingStudent._id || editingStudent.id;
+      const res = await coordinatorAPI.updateStudent(targetId, studentForm);
       if (res.data.success) {
         setShowEditStudentModal(false);
         setEditingStudent(null);
-        loadStudents(studentPagination.page);
+        await loadStudents(studentPagination.page || 1);
+        await loadMentors();
+        await loadAnalytics();
         Swal.fire('Updated', 'Student details updated successfully.', 'success');
       }
     } catch (err) {
@@ -474,11 +505,16 @@ export default function CoordinatorDashboard({ user }) {
   const handleCreateMentor = async (e) => {
     e.preventDefault();
     try {
-      const res = await coordinatorAPI.createMentor(mentorForm);
+      const payload = {
+        ...mentorForm,
+        department: mentorForm.department || dept,
+      };
+      const res = await coordinatorAPI.createMentor(payload);
       if (res.data.success) {
         setShowAddMentorModal(false);
         setMentorForm({ name: '', email: '', department: dept });
-        loadMentors();
+        await loadMentors();
+        await loadStudents(1);
         let alertHtml = `<p>${res.data.message}</p>`;
         if (res.data.demoTempPassword) {
           alertHtml += `<div class="p-2 bg-light border rounded text-dark font-monospace mt-2">
@@ -496,11 +532,16 @@ export default function CoordinatorDashboard({ user }) {
     e.preventDefault();
     if (!editingMentor) return;
     try {
-      const res = await coordinatorAPI.updateMentor(editingMentor._id, mentorForm);
+      const payload = {
+        ...mentorForm,
+        department: mentorForm.department || dept,
+      };
+      const res = await coordinatorAPI.updateMentor(editingMentor._id, payload);
       if (res.data.success) {
         setShowEditMentorModal(false);
         setEditingMentor(null);
-        loadMentors();
+        await loadMentors();
+        await loadStudents(1);
         Swal.fire('Updated', 'Mentor details updated successfully.', 'success');
       }
     } catch (err) {
@@ -535,79 +576,101 @@ export default function CoordinatorDashboard({ user }) {
   // ------------------------------------------
   // ACTIONS: STUDENT-MENTOR ALLOCATION (REQUIREMENT 2)
   // ------------------------------------------
-  const handleAssignMentor = async (mentorIdToAssign) => {
-    if (selectedStudentIds.length === 0) {
+  const handleAssignMentor = async (mentorIdToAssign, customStudentIds = null) => {
+    const studentIds = customStudentIds || selectedStudentIds;
+    if (!studentIds || studentIds.length === 0) {
       Swal.fire('No Students Selected', 'Please check at least one student from the roster to allocate.', 'warning');
       return;
     }
 
-    const targetMentor = mentors.find((m) => m._id === mentorIdToAssign);
-    const targetMentorName = targetMentor ? targetMentor.name : 'Unassigned';
+    try {
+      const res = await coordinatorAPI.assignMentor({
+        studentProfileIds: studentIds,
+        mentorId: mentorIdToAssign || null,
+      });
+      if (res.data.success) {
+        Swal.fire({
+          icon: 'success',
+          title: mentorIdToAssign ? 'Allocation Complete' : 'Mentor Unassigned',
+          text: res.data.message,
+          timer: 2000,
+          showConfirmButton: false,
+        });
+        setSelectedStudentIds([]);
+        setSelectedMentorForAllocation('');
+        await loadStudents(studentPagination.page || 1);
+        await loadAllocStudents();
+        await loadMentors();
+        await loadAnalytics();
+      }
+    } catch (err) {
+      Swal.fire('Allocation Failed', err.response?.data?.message || 'Assignment failed.', 'error');
+    }
+  };
 
-    // Identify which selected students already have a mentor mapped (and not already the target mentor)
-    const conflictingStudents = students.filter(
-      (s) => selectedStudentIds.includes(s._id) && s.mentorId && s.mentorId._id !== mentorIdToAssign
+  const handleQuickReassign = (student) => {
+    const sId = student._id || student.id;
+    const currentMentorName = student.mentorId?.name || 'Unassigned';
+    const currentMentorId = student.mentorId ? (student.mentorId._id || student.mentorId.id || (typeof student.mentorId === 'string' ? student.mentorId : null)) : null;
+
+    const validMentors = mentors.filter(
+      (m) => !(m.name || '').toLowerCase().includes('test') && !(m.email || '').toLowerCase().includes('test')
     );
 
-    const executeAllocation = async () => {
-      try {
-        const res = await coordinatorAPI.assignMentor({
-          studentProfileIds: selectedStudentIds,
-          mentorId: mentorIdToAssign || null,
-        });
-        if (res.data.success) {
-          Swal.fire({
-            icon: 'success',
-            title: 'Allocation Successful',
-            text: res.data.message,
-          });
-          setSelectedStudentIds([]);
-          loadStudents(studentPagination.page);
-          loadMentors();
-          loadAnalytics();
-        }
-      } catch (err) {
-        Swal.fire('Allocation Failed', err.response?.data?.message || 'Assignment failed.', 'error');
-      }
-    };
+    const mentorOptions = validMentors
+      .map(
+        (m) =>
+          `<option value="${m._id || m.id}" ${(m._id || m.id) === currentMentorId ? 'selected' : ''}>${m.name} (${m.assignedStudentCount || 0} active mentees)</option>`
+      )
+      .join('');
 
-    // If any student has an existing mentor, throw warning modal listing students with their mentors!
-    if (conflictingStudents.length > 0) {
-      const conflictListHtml = conflictingStudents
-        .map(
-          (s) =>
-            `<li class="mb-1 text-start"><strong>${s.name}</strong> (${s.rollNumber}) — Current: <span class="text-primary fw-semibold">${s.mentorId.name}</span></li>`
-        )
-        .join('');
-
-      Swal.fire({
-        title: 'Reassign Existing Mentor(s)?',
-        html: `
-          <div class="text-start">
-            <p class="mb-2">The following <strong>${conflictingStudents.length}</strong> selected student(s) are already assigned to a faculty mentor:</p>
-            <ul class="small text-muted ps-3 mb-3 border rounded p-2 bg-light" style="max-height: 150px; overflow-y: auto;">
-              ${conflictListHtml}
-            </ul>
-            <div class="alert alert-warning py-2 small mb-0">
-              <i class="bi bi-exclamation-triangle-fill me-1"></i>
-              Are you sure you want to change the mentor for all selected students to <strong>${targetMentorName}</strong>?
-            </div>
+    Swal.fire({
+      title: `Reassign Mentor: ${student.name}`,
+      html: `
+        <div class="text-start">
+          <p class="mb-1 text-muted small">Roll Number: <strong class="text-dark font-monospace">${student.rollNumber}</strong></p>
+          <p class="mb-3 text-muted small">Current Mentor: <span class="badge bg-primary-subtle text-primary border border-primary-subtle">${currentMentorName}</span></p>
+          <label class="form-label small fw-semibold text-dark">Select New Faculty Mentor:</label>
+          <select id="quick-reassign-select" class="form-select form-select-sm mb-3">
+            <option value="">-- Choose Faculty Mentor --</option>
+            ${mentorOptions}
+          </select>
+          <div class="form-check p-2 rounded bg-light border">
+            <input class="form-check-input ms-1" type="checkbox" id="quick-unassign-check" />
+            <label class="form-check-label small text-danger fw-semibold ms-2" for="quick-unassign-check">
+              Set as Unassigned (Remove Current Mentor)
+            </label>
           </div>
-        `,
-        icon: 'warning',
-        showCancelButton: true,
-        confirmButtonColor: '#2563eb',
-        cancelButtonColor: '#64748b',
-        confirmButtonText: 'Yes, Reassign All',
-        cancelButtonText: 'Cancel',
-      }).then((result) => {
-        if (result.isConfirmed) {
-          executeAllocation();
+        </div>
+      `,
+      showCancelButton: true,
+      confirmButtonText: 'Save Reassignment',
+      confirmButtonColor: '#2563eb',
+      cancelButtonText: 'Cancel',
+      didOpen: () => {
+        const check = document.getElementById('quick-unassign-check');
+        const sel = document.getElementById('quick-reassign-select');
+        if (check && sel) {
+          check.addEventListener('change', () => {
+            sel.disabled = check.checked;
+          });
         }
-      });
-    } else {
-      executeAllocation();
-    }
+      },
+      preConfirm: () => {
+        const isUnassign = document.getElementById('quick-unassign-check')?.checked;
+        if (isUnassign) return null;
+        const val = document.getElementById('quick-reassign-select')?.value;
+        if (!val) {
+          Swal.showValidationMessage('Please select a faculty mentor or check Unassign.');
+          return false;
+        }
+        return val;
+      },
+    }).then((result) => {
+      if (result.isConfirmed) {
+        handleAssignMentor(result.value, [sId]);
+      }
+    });
   };
 
   const toggleStudentSelection = (id) => {
@@ -791,6 +854,70 @@ export default function CoordinatorDashboard({ user }) {
       Swal.fire('Downloaded', `Exported 2-sheet workbook for ${d.companyName}.`, 'success');
     } catch (err) {
       Swal.fire('Download Failed', 'Could not export drive Excel sheet.', 'error');
+    }
+  };
+
+  const handleDownloadExcelLive = async (num, params = {}) => {
+    try {
+      let res;
+      let filename = `Excel_${num}_${dept}_${Date.now()}.xlsx`;
+      if (num === 1) {
+        res = await excelAPI.downloadExcel1_QSGauge({ department: dept, ...params });
+        filename = `QS_I-Gauge_Data_${dept}_2025-26.xlsx`;
+      } else if (num === 3) {
+        res = await excelAPI.downloadExcel3_Drives({ department: dept, ...params });
+        filename = `Drives_Detail_Workbook_${dept}_${Date.now()}.xlsx`;
+      } else if (num === 4) {
+        res = await excelAPI.downloadExcel4_Master({ department: dept, ...params });
+        filename = `Master_Placement_Matrix_${dept}_${Date.now()}.xlsx`;
+      } else if (num === 5) {
+        res = await excelAPI.downloadExcel5_UnwillingnessPlaced({ department: dept, ...params });
+        filename = `Unwillingness_and_Placed_Register_${dept}_${Date.now()}.xlsx`;
+      }
+      triggerBlobDownload(res.data, filename);
+      Swal.fire({
+        icon: 'success',
+        title: 'Download Complete',
+        text: `Institutional Excel file "${filename}" downloaded successfully.`,
+        timer: 2000,
+        showConfirmButton: false,
+      });
+    } catch (err) {
+      Swal.fire('Download Failed', err.response?.data?.message || 'Failed to download Excel report.', 'error');
+    }
+  };
+
+  const handleDownloadSampleTemplate = async (type) => {
+    try {
+      const res = await excelAPI.downloadSampleTemplate(type);
+      const filename = `Sample_Template_${type}.xlsx`;
+      triggerBlobDownload(res.data, filename);
+      Swal.fire({
+        icon: 'success',
+        title: 'Template Downloaded',
+        text: `Blank sample template "${filename}" downloaded.`,
+        timer: 2000,
+        showConfirmButton: false,
+      });
+    } catch (err) {
+      Swal.fire('Download Failed', err.response?.data?.message || 'Failed to download sample template.', 'error');
+    }
+  };
+
+  const handleDownloadDriveTracker = async (driveId, companyName) => {
+    try {
+      const res = await excelAPI.downloadDriveTracker(driveId);
+      const safeName = (companyName || 'Drive').replace(/[^a-zA-Z0-9_-]/g, '_');
+      triggerBlobDownload(res.data, `${safeName}_Drive_Tracker_${Date.now()}.xlsx`);
+      Swal.fire({
+        icon: 'success',
+        title: 'Drive Tracker Downloaded',
+        text: `Comprehensive 5-sheet tracker for ${companyName} downloaded successfully.`,
+        timer: 2000,
+        showConfirmButton: false,
+      });
+    } catch (err) {
+      Swal.fire('Download Failed', err.response?.data?.message || 'Failed to download drive tracker.', 'error');
     }
   };
 
@@ -1197,12 +1324,12 @@ export default function CoordinatorDashboard({ user }) {
               )}
             </div>
 
-            {analyticsLoading || !analytics ? (
+            {!analytics ? (
               <div className="text-center py-5 text-muted bg-white rounded-3 shadow-sm">
                 <span className="spinner-border text-primary me-2"></span> Loading departmental intelligence & insights...
               </div>
             ) : (
-              <div>
+              <div style={{ opacity: analyticsLoading ? 0.65 : 1, transition: 'opacity 0.15s ease' }}>
                 {/* 1. TOP KEY METRICS CARDS (KPIS) */}
                 <div className="row g-3 mb-4">
                   <div className="col-12 col-sm-6 col-xl-2">
@@ -1827,6 +1954,59 @@ export default function CoordinatorDashboard({ user }) {
                   </div>
                 </div>
 
+                {/* Bulk Mentor Assignment Bar for Selected Students */}
+                {selectedStudentIds.length > 0 && (
+                  <div className="p-3 bg-primary-subtle border-bottom d-flex flex-wrap align-items-center justify-content-between gap-2">
+                    <div className="d-flex align-items-center gap-2">
+                      <span className="badge bg-primary fs-6 px-3 py-2">
+                        <i className="bi bi-check2-square me-1"></i> {selectedStudentIds.length} Selected
+                      </span>
+                      <span className="small fw-semibold text-dark">
+                        Reassign selected student(s) to a faculty mentor:
+                      </span>
+                    </div>
+                    <div className="d-flex align-items-center gap-2 flex-grow-1" style={{ maxWidth: '540px' }}>
+                      <select
+                        className="form-select form-select-sm"
+                        value={selectedMentorForAllocation}
+                        onChange={(e) => setSelectedMentorForAllocation(e.target.value)}
+                      >
+                        <option value="">-- Choose Target Faculty Mentor --</option>
+                        {mentors.map((m) => (
+                          <option key={m._id || m.id} value={m._id || m.id}>
+                            {m.name} ({m.assignedStudentCount || 0} active mentees)
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm text-nowrap"
+                        disabled={!selectedMentorForAllocation}
+                        onClick={() => handleAssignMentor(selectedMentorForAllocation)}
+                        title="Reassign selected students"
+                      >
+                        <i className="bi bi-person-check-fill me-1"></i> Reassign
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline-danger btn-sm text-nowrap"
+                        onClick={() => handleAssignMentor(null)}
+                        title="Remove mentor assignment"
+                      >
+                        Unassign
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-outline-secondary btn-sm"
+                        onClick={() => setSelectedStudentIds([])}
+                        title="Deselect all"
+                      >
+                        <i className="bi bi-x-lg"></i>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Students Table */}
                 <div className="table-responsive">
                   <table className="table table-hover align-middle mb-0 small">
@@ -1906,9 +2086,29 @@ export default function CoordinatorDashboard({ user }) {
                             </td>
                             <td>
                               {s.mentorId ? (
-                                <span className="text-primary fw-semibold">{s.mentorId.name}</span>
+                                <div className="d-flex align-items-center gap-1">
+                                  <span className="text-primary fw-semibold">{s.mentorId.name}</span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-outline-primary py-0 px-1 border-0"
+                                    onClick={() => handleQuickReassign(s)}
+                                    title="Reassign mentor"
+                                  >
+                                    <i className="bi bi-arrow-repeat text-primary"></i>
+                                  </button>
+                                </div>
                               ) : (
-                                <span className="text-warning small"><i className="bi bi-clock me-1"></i>Unassigned</span>
+                                <div className="d-flex align-items-center gap-1">
+                                  <span className="text-warning small"><i className="bi bi-clock me-1"></i>Unassigned</span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-outline-primary py-0 px-1 border-0"
+                                    onClick={() => handleQuickReassign(s)}
+                                    title="Assign mentor"
+                                  >
+                                    <i className="bi bi-plus-circle text-primary"></i>
+                                  </button>
+                                </div>
                               )}
                             </td>
                             <td className="text-end">
@@ -1921,6 +2121,13 @@ export default function CoordinatorDashboard({ user }) {
                                   <i className="bi bi-eye"></i>
                                 </button>
                                 <button
+                                  className="btn btn-outline-info"
+                                  onClick={() => handleQuickReassign(s)}
+                                  title="Reassign mentor"
+                                >
+                                  <i className="bi bi-person-gear"></i>
+                                </button>
+                                <button
                                   className="btn btn-outline-secondary"
                                   onClick={() => {
                                     setEditingStudent(s);
@@ -1931,6 +2138,7 @@ export default function CoordinatorDashboard({ user }) {
                                       department: s.department,
                                       section: s.section || 'A',
                                       studentCategory: s.studentCategory || 'Day Scholar',
+                                      mentorId: s.mentorId ? (s.mentorId._id || s.mentorId.id || (typeof s.mentorId === 'string' ? s.mentorId : '')) : '',
                                     });
                                     setShowEditStudentModal(true);
                                   }}
@@ -1982,7 +2190,9 @@ export default function CoordinatorDashboard({ user }) {
                             <td className="fw-bold text-dark">{m.name}</td>
                             <td className="text-muted">{m.email}</td>
                             <td><span className="badge bg-light text-dark border">{m.department}</span></td>
-                            <td><span className="badge bg-primary fs-6">{m.assignedStudentCount || 0} Students</span></td>
+                            <td>
+                              <span className="badge bg-primary fs-6 me-2">{m.assignedStudentCount || 0} Students</span>
+                            </td>
                             <td><span className={`badge ${m.status === 'active' ? 'bg-success' : 'bg-secondary'}`}>{m.status}</span></td>
                             <td className="text-end">
                               <div className="btn-group btn-group-sm">
@@ -2015,9 +2225,14 @@ export default function CoordinatorDashboard({ user }) {
               </div>
             )}
 
-            {/* SUB-TAB 3: STUDENT-MENTOR ALLOCATION (REQUIREMENT 2: INLINE MAPPING & CONFLICT DIALOG) */}
+            {/* SUB-TAB 3: STUDENT-MENTOR ALLOCATION (REQUIREMENT 2: UNIFIED ALLOCATION & LIVE FILTERS) */}
             {managementSubTab === 'allocation' && (() => {
-              const allocFilteredStudents = students.filter((s) => {
+              const validMentors = mentors.filter(
+                (m) => !(m.name || '').toLowerCase().includes('test') && !(m.email || '').toLowerCase().includes('test')
+              );
+              const sourceStudents = allocStudents.length > 0 ? allocStudents : students;
+
+              const allocFilteredStudents = sourceStudents.filter((s) => {
                 if (allocSearch.trim()) {
                   const term = allocSearch.toLowerCase();
                   const match =
@@ -2035,16 +2250,16 @@ export default function CoordinatorDashboard({ user }) {
 
               const isAllFilteredSelected =
                 allocFilteredStudents.length > 0 &&
-                allocFilteredStudents.every((s) => selectedStudentIds.includes(s._id));
+                allocFilteredStudents.every((s) => selectedStudentIds.includes(s._id || s.id));
 
               const toggleSelectAllFiltered = () => {
                 if (isAllFilteredSelected) {
                   // Deselect visible filtered students
-                  const filteredIds = new Set(allocFilteredStudents.map((s) => s._id));
+                  const filteredIds = new Set(allocFilteredStudents.map((s) => s._id || s.id));
                   setSelectedStudentIds(selectedStudentIds.filter((id) => !filteredIds.has(id)));
                 } else {
                   // Select all visible filtered students
-                  const newSelected = new Set([...selectedStudentIds, ...allocFilteredStudents.map((s) => s._id)]);
+                  const newSelected = new Set([...selectedStudentIds, ...allocFilteredStudents.map((s) => s._id || s.id)]);
                   setSelectedStudentIds(Array.from(newSelected));
                 }
               };
@@ -2055,10 +2270,10 @@ export default function CoordinatorDashboard({ user }) {
                   <div className="alert alert-info py-2 small mb-4 d-flex justify-content-between align-items-center">
                     <div>
                       <i className="bi bi-info-circle-fill me-2"></i>
-                      <strong>Mentorship Rule:</strong> A student can be assigned to only <strong>one mentor</strong> at a time. If an already-assigned student is selected, you will be prompted to confirm reassigning them.
+                      <strong>Mentorship Allocation:</strong> Directly allocate or reassign faculty mentors to students. Allocation and reassignment are unified in one step.
                     </div>
                     <span className="badge bg-white text-info border">
-                      {mentors.length} Faculty Mentors Active
+                      {validMentors.length} Faculty Mentors Active
                     </span>
                   </div>
 
@@ -2088,8 +2303,8 @@ export default function CoordinatorDashboard({ user }) {
                             onChange={(e) => setSelectedMentorForAllocation(e.target.value)}
                           >
                             <option value="">-- Choose Faculty Mentor --</option>
-                            {mentors.map((m) => (
-                              <option key={m._id} value={m._id}>
+                            {validMentors.map((m) => (
+                              <option key={m._id || m.id} value={m._id || m.id}>
                                 {m.name} ({m.assignedStudentCount || 0} active mentees)
                               </option>
                             ))}
@@ -2100,12 +2315,12 @@ export default function CoordinatorDashboard({ user }) {
                       <div className="col-12 col-md-3 d-flex gap-2">
                         <button
                           type="button"
-                          className="btn btn-primary btn-sm flex-grow-1 shadow-sm"
+                          className="btn btn-primary btn-sm flex-grow-1 shadow-sm fw-semibold"
                           disabled={selectedStudentIds.length === 0 || !selectedMentorForAllocation}
                           onClick={() => handleAssignMentor(selectedMentorForAllocation)}
-                          title="Assign selected students to chosen faculty mentor"
+                          title="Assign or reassign selected students to chosen faculty mentor"
                         >
-                          <i className="bi bi-person-check-fill me-1"></i> Assign Selected
+                          <i className="bi bi-person-check-fill me-1"></i> Assign / Reassign
                         </button>
                         <button
                           type="button"
@@ -2120,10 +2335,10 @@ export default function CoordinatorDashboard({ user }) {
                     </div>
                   </div>
 
-                  {/* Inline Allocation Filters */}
+                  {/* Inline Allocation Filters with Apply Filter Button */}
                   <div className="card border-0 bg-light p-3 mb-3 rounded-3">
                     <div className="row g-2 align-items-center">
-                      <div className="col-12 col-md-4">
+                      <div className="col-12 col-md-3">
                         <div className="input-group input-group-sm">
                           <span className="input-group-text bg-white"><i className="bi bi-search"></i></span>
                           <input
@@ -2132,6 +2347,9 @@ export default function CoordinatorDashboard({ user }) {
                             placeholder="Filter by name, roll no, email..."
                             value={allocSearch}
                             onChange={(e) => setAllocSearch(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') loadAllocStudents();
+                            }}
                           />
                         </div>
                       </div>
@@ -2149,15 +2367,15 @@ export default function CoordinatorDashboard({ user }) {
                         </select>
                       </div>
 
-                      <div className="col-6 col-md-3">
+                      <div className="col-6 col-md-2">
                         <select
                           className="form-select form-select-sm"
                           value={allocMentorStatus}
                           onChange={(e) => setAllocMentorStatus(e.target.value)}
                         >
                           <option value="all">All Students</option>
-                          <option value="unassigned">⚠️ Unassigned Students Only</option>
-                          <option value="assigned">✓ Already Assigned Students</option>
+                          <option value="unassigned">⚠️ Unassigned Only</option>
+                          <option value="assigned">✓ Assigned Only</option>
                         </select>
                       </div>
 
@@ -2173,19 +2391,28 @@ export default function CoordinatorDashboard({ user }) {
                         </select>
                       </div>
 
-                      <div className="col-6 col-md-1 text-end">
+                      <div className="col-6 col-md-3 d-flex gap-2">
                         <button
                           type="button"
-                          className="btn btn-sm btn-outline-secondary w-100"
+                          className="btn btn-sm btn-primary fw-semibold flex-fill shadow-sm"
+                          onClick={() => loadAllocStudents()}
+                          title="Apply filter to view matching students"
+                        >
+                          <i className="bi bi-funnel-fill me-1"></i> Apply Filter
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-outline-secondary flex-fill"
                           onClick={() => {
                             setAllocSearch('');
                             setAllocSection('all');
                             setAllocMentorStatus('all');
                             setAllocCategory('all');
+                            loadAllocStudents({ search: '', section: 'all', category: 'all', mentorStatus: 'all' });
                           }}
-                          title="Reset allocation filters"
+                          title="Reset allocation filters to view all students"
                         >
-                          Reset
+                          <i className="bi bi-arrow-counterclockwise me-1"></i> Reset
                         </button>
                       </div>
                     </div>
@@ -2236,15 +2463,16 @@ export default function CoordinatorDashboard({ user }) {
                             </tr>
                           ) : (
                             allocFilteredStudents.map((s) => {
-                              const isChecked = selectedStudentIds.includes(s._id);
+                              const isChecked = selectedStudentIds.includes(s._id || s.id);
+                              const sId = s._id || s.id;
                               return (
-                                <tr key={s._id} className={isChecked ? 'table-primary-subtle' : ''}>
+                                <tr key={sId} className={isChecked ? 'table-primary-subtle' : ''}>
                                   <td>
                                     <input
                                       type="checkbox"
                                       className="form-check-input"
                                       checked={isChecked}
-                                      onChange={() => toggleStudentSelection(s._id)}
+                                      onChange={() => toggleStudentSelection(sId)}
                                     />
                                   </td>
                                   <td className="fw-bold font-monospace text-primary">{s.rollNumber}</td>
@@ -2270,24 +2498,54 @@ export default function CoordinatorDashboard({ user }) {
                                   </td>
                                   <td>
                                     {s.mentorId ? (
-                                      <span className="badge bg-primary-subtle text-primary border border-primary-subtle px-2 py-1">
-                                        <i className="bi bi-person-badge me-1"></i> {s.mentorId.name}
-                                      </span>
+                                      <div className="d-flex align-items-center gap-1">
+                                        <span className="badge bg-primary-subtle text-primary border border-primary-subtle px-2 py-1">
+                                          <i className="bi bi-person-badge me-1"></i> {s.mentorId.name}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          className="btn btn-xs btn-outline-primary py-0 px-1 border-0"
+                                          onClick={() => handleQuickReassign(s)}
+                                          title="Reassign mentor"
+                                        >
+                                          <i className="bi bi-arrow-repeat text-primary"></i>
+                                        </button>
+                                      </div>
                                     ) : (
-                                      <span className="badge bg-warning-subtle text-dark border border-warning px-2 py-1">
-                                        <i className="bi bi-clock me-1"></i> Unassigned
-                                      </span>
+                                      <div className="d-flex align-items-center gap-1">
+                                        <span className="badge bg-warning-subtle text-dark border border-warning px-2 py-1">
+                                          <i className="bi bi-clock me-1"></i> Unassigned
+                                        </span>
+                                        <button
+                                          type="button"
+                                          className="btn btn-xs btn-outline-primary py-0 px-1 border-0"
+                                          onClick={() => handleQuickReassign(s)}
+                                          title="Assign mentor"
+                                        >
+                                          <i className="bi bi-plus-circle text-primary"></i>
+                                        </button>
+                                      </div>
                                     )}
                                   </td>
                                   <td className="text-end">
-                                    <button
-                                      type="button"
-                                      className="btn btn-sm btn-outline-primary"
-                                      onClick={() => setSelectedStudentForView(s)}
-                                      title="View student profile"
-                                    >
-                                      <i className="bi bi-eye"></i>
-                                    </button>
+                                    <div className="btn-group btn-group-sm">
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-outline-primary"
+                                        onClick={() => setSelectedStudentForView(s)}
+                                        title="View student profile"
+                                      >
+                                        <i className="bi bi-eye"></i>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-outline-info"
+                                        onClick={() => handleQuickReassign(s)}
+                                        title="Reassign mentor"
+                                      >
+                                        <i className="bi bi-person-gear"></i>
+                                      </button>
+                                    </div>
                                   </td>
                                 </tr>
                               );
@@ -2325,38 +2583,46 @@ export default function CoordinatorDashboard({ user }) {
                 </span>
               </div>
               <div className="d-flex flex-wrap gap-2">
-                <a
-                  href={`/api/excels/1-qs-gauge?department=${dept}`}
-                  download
+                <button
+                  type="button"
+                  onClick={() => handleDownloadExcelLive(1)}
                   className="btn btn-outline-success btn-sm fw-semibold"
                   title="Download QS I-Gauge Data (2025-26) for your department"
                 >
-                  <i className="bi bi-file-earmark-check-fill me-1"></i> QS I-Gauge Data (2025–26)
-                </a>
-                <a
-                  href="/api/excels/3-drives-detail"
-                  download
+                  <i className="bi bi-file-earmark-check-fill me-1"></i> QS I-Gauge Data
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadExcelLive(3)}
                   className="btn btn-outline-info btn-sm fw-semibold"
                   title="Download Drive-Specific Details & Round Analysis Workbook"
                 >
-                  <i className="bi bi-folder2-open me-1"></i> Drive Details & Analysis
-                </a>
-                <a
-                  href={`/api/excels/4-master-tracking?department=${dept}`}
-                  download
+                  <i className="bi bi-folder2-open me-1"></i> Drives Analysis
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadExcelLive(4)}
                   className="btn btn-outline-warning btn-sm fw-semibold text-dark"
                   title="Download Master Placement Tracking Matrix for your department"
                 >
-                  <i className="bi bi-grid-3x3-gap-fill me-1"></i> Master Placement Matrix
-                </a>
-                <a
-                  href={`/api/excels/5-unwillingness-and-placed?department=${dept}`}
-                  download
+                  <i className="bi bi-grid-3x3-gap-fill me-1"></i> Master Matrix
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadExcelLive(5)}
                   className="btn btn-outline-danger btn-sm fw-semibold"
                   title="Download Placement Unwillingness & Placed Students Register"
                 >
-                  <i className="bi bi-layers-fill me-1"></i> Unwillingness & Placed Register
-                </a>
+                  <i className="bi bi-layers-fill me-1"></i> Dual Register
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadSampleTemplate('4-master-tracking')}
+                  className="btn btn-outline-secondary btn-sm"
+                  title="Download sample template"
+                >
+                  <i className="bi bi-file-earmark-arrow-down me-1"></i> Sample Template
+                </button>
                 <button
                   className="btn btn-warning text-dark btn-sm fw-semibold shadow-sm"
                   onClick={() => {
@@ -2670,6 +2936,21 @@ export default function CoordinatorDashboard({ user }) {
                       required
                     />
                   </div>
+                  <div className="mb-3">
+                    <label className="form-label small fw-semibold">Faculty Mentor (Optional)</label>
+                    <select
+                      className="form-select form-select-sm"
+                      value={studentForm.mentorId || ''}
+                      onChange={(e) => setStudentForm({ ...studentForm, mentorId: e.target.value })}
+                    >
+                      <option value="">-- No Mentor (Assign Later) --</option>
+                      {mentors.map((m) => (
+                        <option key={m._id || m.id} value={m._id || m.id}>
+                          {m.name} ({m.assignedStudentCount || 0} active mentees)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
                 <div className="modal-footer bg-light">
                   <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowAddStudentModal(false)}>Cancel</button>
@@ -2743,6 +3024,24 @@ export default function CoordinatorDashboard({ user }) {
                         <option value="Hosteller">Hosteller</option>
                       </select>
                     </div>
+                  </div>
+                  <div className="mb-3">
+                    <label className="form-label small fw-semibold">Faculty Mentor (Assign / Reassign)</label>
+                    <select
+                      className="form-select form-select-sm"
+                      value={studentForm.mentorId || ''}
+                      onChange={(e) => setStudentForm({ ...studentForm, mentorId: e.target.value })}
+                    >
+                      <option value="">-- No Mentor (Unassigned) --</option>
+                      {mentors.map((m) => (
+                        <option key={m._id || m.id} value={m._id || m.id}>
+                          {m.name} ({m.assignedStudentCount || 0} active mentees)
+                        </option>
+                      ))}
+                    </select>
+                    <small className="text-muted d-block mt-1" style={{ fontSize: '0.75rem' }}>
+                      Change or reassign this student's faculty mentor.
+                    </small>
                   </div>
                 </div>
                 <div className="modal-footer bg-light">
