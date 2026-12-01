@@ -24,3 +24,19 @@ yarn-error.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Private planning docs (never push)
+plans/
+
+# AI tools (push selectively later)
+AI/
+ai/
+server/.agents/
+server/.claude/
+server/.cursor/
+server/.devin/
+server/prisma-8.md
+
+# Token caches and credentials
+.token_cache.json
+*.env.local
