@@ -1083,6 +1083,13 @@ export default function CoordinatorDashboard({ user }) {
 
                 <div className="d-flex gap-2 flex-wrap">
                   <button
+                    className="btn btn-sm btn-success fw-semibold px-3 shadow-sm"
+                    onClick={() => handleDownloadExcelLive(1)}
+                    title="Download Final Student Report in QS I-Gauge format"
+                  >
+                    <i className="bi bi-file-earmark-spreadsheet-fill me-1"></i> Download Report
+                  </button>
+                  <button
                     className="btn btn-sm btn-outline-primary px-3 shadow-sm"
                     onClick={() => setShowStudentRecordsWindow(true)}
                     title="Open floating window with filtered students"

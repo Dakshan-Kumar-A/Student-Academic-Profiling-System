@@ -4,6 +4,7 @@ const xlsx = require('xlsx');
 const { StudentProfile, DepartmentDrive, PlacementUnwillingness, User } = require('../models');
 const { protect } = require('../middleware/auth');
 const { logSystemEvent } = require('../utils/logger');
+const { buildDepartmentFilter } = require('../utils/departments');
 
 // All Excel endpoints require authentication (coordinator, mentor, placement_officer, admin)
 router.use(protect);
@@ -37,7 +38,12 @@ router.get('/1-qs-gauge', async (req, res) => {
     const deptScope = resolveDepartmentScope(req);
     const query = {};
     if (deptScope) {
-      query.department = { $regex: new RegExp(`^${deptScope}$`, 'i') };
+      const deptClause = buildDepartmentFilter(deptScope);
+      if (deptClause && deptClause.department) {
+        query.department = deptClause.department;
+      } else {
+        query.department = { $regex: new RegExp(`^${deptScope}$`, 'i') };
+      }
     }
 
     const students = await StudentProfile.find(query)
@@ -46,6 +52,18 @@ router.get('/1-qs-gauge', async (req, res) => {
       .lean();
 
     const deptLabel = deptScope ? deptScope.toUpperCase() : 'ALL DEPARTMENTS';
+
+    const formatCampusMode = (mode) => {
+      if (!mode) return 'ON CAMPUS';
+      return String(mode).toLowerCase().includes('off') ? 'OFF CAMPUS' : 'ON CAMPUS';
+    };
+
+    const formatOfferSalary = (offer) => {
+      const ctc = Number(offer?.packageCTC);
+      if (Number.isFinite(ctc) && ctc > 0) return ctc;
+      if (offer?.stipend) return offer.stipend;
+      return 'NA';
+    };
 
     // Construct raw rows matching exact template
     const rows = [
@@ -85,55 +103,73 @@ router.get('/1-qs-gauge', async (req, res) => {
 
     let sNo = 1;
     students.forEach((s) => {
-      const isPlacement = (s.careerGoal || '').toLowerCase() === 'placement';
-      const isHigher = (s.careerGoal || '').toLowerCase().includes('higher');
-      const isEnt = (s.careerGoal || '').toLowerCase().includes('entrepreneur');
+      const primaryGoal = typeof s.careerGoal === 'object' && s.careerGoal
+        ? String(s.careerGoal.primaryGoal || '')
+        : String(s.careerGoal || '');
+      const goalLower = primaryGoal.toLowerCase();
+
+      const offers = Array.isArray(s.placementOffers) ? s.placementOffers : [];
+      const hasPlacementRecord = Boolean(
+        s.placementStatus?.isPlaced ||
+        s.isPlaced === 'Yes' ||
+        s.placedCompany ||
+        offers.length > 0
+      );
+
+      const isPlacement = goalLower === 'placement' || hasPlacementRecord;
+      const isHigher = goalLower.includes('higher');
+      const isEnt = goalLower.includes('entrepreneur');
 
       // Placement Company 1 & 2
-      const offers = Array.isArray(s.placementOffers) ? s.placementOffers : [];
       let comp1Name = 'NA', comp1Salary = 'NA', comp1Type = 'NA';
       let comp2Name = 'NA', comp2Salary = 'NA', comp2Type = 'NA';
 
-      if (isPlacement && (s.isPlaced === 'Yes' || offers.length > 0)) {
+      if (isPlacement && hasPlacementRecord) {
         if (offers.length > 0) {
           const off1 = offers[0];
           comp1Name = off1.companyName || 'NA';
-          comp1Salary = off1.packageCTC ? Number(off1.packageCTC) : 'NA';
-          comp1Type = off1.placementType || 'ON CAMPUS';
+          comp1Salary = formatOfferSalary(off1);
+          comp1Type = formatCampusMode(off1.placementType || s.placementMode || s.placementStatus?.placementType);
 
           if (offers.length > 1) {
             const off2 = offers[1];
             comp2Name = off2.companyName || 'NA';
-            comp2Salary = off2.packageCTC ? Number(off2.packageCTC) : 'NA';
-            comp2Type = off2.placementType || 'ON CAMPUS';
+            comp2Salary = formatOfferSalary(off2);
+            comp2Type = formatCampusMode(off2.placementType || s.placementMode || s.placementStatus?.placementType);
           }
-        } else if (s.placedCompany) {
-          comp1Name = s.placedCompany || 'NA';
-          comp1Salary = s.salaryPackage ? Number(s.salaryPackage) : 'NA';
-          comp1Type = s.placementType || 'ON CAMPUS';
+        } else if (s.placedCompany || s.placementStatus?.companyName) {
+          const ctcVal = Number(s.placedPackageLPA ?? s.placementStatus?.packageCTC ?? s.salaryPackage);
+          comp1Name = s.placedCompany || s.placementStatus?.companyName || 'NA';
+          comp1Salary = Number.isFinite(ctcVal) && ctcVal > 0 ? ctcVal : (s.placementStatus?.stipend || 'NA');
+          comp1Type = formatCampusMode(s.placementMode || s.placementStatus?.placementType || s.placementType);
         }
       }
 
-      const placementRemarks = s.mentorRemarks?.placementRemarks || (isPlacement ? '' : 'NA');
+      const remarksObj = s.mentorRemarks && typeof s.mentorRemarks === 'object' && !Array.isArray(s.mentorRemarks)
+        ? s.mentorRemarks
+        : {};
+      const placementRemarks = remarksObj.placementRemarks || (isPlacement ? '' : 'NA');
 
       // Entrepreneurship columns
+      const entDetails = s.entrepreneurshipDetails || s.careerGoal?.entrepreneurship || {};
       let entComp = 'NA', entDesig = 'NA', entIncome = 'NA';
       if (isEnt) {
-        entComp = s.entrepreneurshipDetails?.startupName || s.entrepreneurshipDetails?.companyName || 'NA';
-        entDesig = s.entrepreneurshipDetails?.designation || 'Founder / Director';
-        entIncome = s.entrepreneurshipDetails?.annualRevenue || s.entrepreneurshipDetails?.income || 'NA';
+        entComp = entDetails.startupName || entDetails.companyName || entDetails.ventureIdea || 'NA';
+        entDesig = entDetails.designation || entDetails.currentStage || entDetails.stage || 'Founder / Director';
+        entIncome = entDetails.annualRevenue || entDetails.income || 'NA';
       }
-      const entRemarks = s.mentorRemarks?.entrepreneurshipRemarks || (isEnt ? '' : 'NA');
+      const entRemarks = remarksObj.entrepreneurshipRemarks || (isEnt ? '' : 'NA');
 
       // Higher Studies columns
+      const hsDetails = s.higherStudiesDetails || s.careerGoal?.higherStudies || {};
       let hsDegree = 'NA', hsInst = 'NA', hsProg = 'NA', hsYear = 'NA';
       if (isHigher) {
-        hsDegree = s.higherStudiesDetails?.degree || s.higherStudiesDetails?.targetDegree || 'PG/PhD';
-        hsInst = s.higherStudiesDetails?.institution || s.higherStudiesDetails?.targetInstitution || 'NA';
-        hsProg = s.higherStudiesDetails?.fieldOfStudy || s.higherStudiesDetails?.specialization || 'NA';
-        hsYear = s.higherStudiesDetails?.admissionYear || s.higherStudiesDetails?.expectedAdmissionYear || 'NA';
+        hsDegree = hsDetails.degree || hsDetails.targetDegree || hsDetails.preferredProgramme || 'PG/PhD';
+        hsInst = hsDetails.institution || hsDetails.targetInstitution || hsDetails.targetInstitutions || 'NA';
+        hsProg = hsDetails.fieldOfStudy || hsDetails.specialization || hsDetails.fieldOfSpecialization || 'NA';
+        hsYear = hsDetails.admissionYear || hsDetails.expectedAdmissionYear || 'NA';
       }
-      const hsRemarks = s.mentorRemarks?.higherStudiesRemarks || (isHigher ? '' : 'NA');
+      const hsRemarks = remarksObj.higherStudiesRemarks || (isHigher ? '' : 'NA');
 
       rows.push([
         sNo++,

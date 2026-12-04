@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
 const xlsx = require('xlsx');
 const User = require('../models/User');
 const StudentProfile = require('../models/StudentProfile');
@@ -15,6 +16,31 @@ const prisma = require('../prisma');
 const { sendPlacementRoundEmail } = require('../utils/mailer');
 const { logSystemEvent } = require('../utils/logger');
 const { buildDepartmentFilter, getDepartmentAliases } = require('../utils/departments');
+const { processBulkPlacementUpload } = require('../utils/placementBulkImport');
+
+const placementExcelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  fileFilter: (req, file, cb) => {
+    if (file.originalname.match(/\.(xlsx|xls|csv)$/i)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Please upload a valid Excel (.xlsx, .xls) or CSV file.'));
+    }
+  },
+});
+
+const handlePlacementExcelFile = (req, res, next) => {
+  placementExcelUpload.single('file')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: err.message || 'Invalid file upload. Please upload a valid .xlsx, .xls, or .csv file.',
+      });
+    }
+    next();
+  });
+};
 
 // Placement Officer and Admin access (with specific read-only allowances for Coordinators)
 router.use(protect);
@@ -480,6 +506,107 @@ router.post('/students/:id/mark-placed', authorize('placement_officer', 'admin')
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// @route   GET /api/placement/students/bulk-placement-template
+// @desc    Download sample Excel template for bulk marking students as Placed
+router.get('/students/bulk-placement-template', authorize('placement_officer', 'admin'), (req, res) => {
+  try {
+    const sample = [
+      {
+        'Roll No': '23BCS001',
+        'College Email': 'student1@kct.ac.in',
+        'Name': 'Sample Student 1',
+        'Placed?': 'Yes',
+        'Company Name': 'Infosys',
+        'Job Location': 'Bangalore',
+        'Job Role': 'Systems Engineer - Trainee',
+        'Placement Mode': 'On campus',
+        'Offer Type': 'Full-Time only',
+        'Package CTC': '3.6 lakhs',
+      },
+      {
+        'Roll No': '23BCS002',
+        'College Email': 'student2@kct.ac.in',
+        'Name': 'Sample Student 2',
+        'Placed?': 'Yes',
+        'Company Name': 'IBM',
+        'Job Location': 'Bangalore',
+        'Job Role': 'Research Intern',
+        'Placement Mode': 'On campus',
+        'Offer Type': 'Internship only',
+        'Package CTC': '50.000',
+      },
+    ];
+    const ws = xlsx.utils.json_to_sheet(sample);
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, ws, 'Placement_Bulk_Update');
+    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    res.setHeader('Content-Disposition', 'attachment; filename="Bulk_Placement_Update_Template.xlsx"');
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    return res.send(buffer);
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to generate placement template.' });
+  }
+});
+
+// @route   POST /api/placement/students/bulk-mark-placed
+// @desc    Upload Excel to bulk match existing students and update their placement status & offers
+router.post('/students/bulk-mark-placed', authorize('placement_officer', 'admin'), handlePlacementExcelFile, async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ success: false, message: 'Please upload an Excel (.xlsx, .xls) or CSV file.' });
+  }
+
+  try {
+    const rawResults = await processBulkPlacementUpload({
+      fileBuffer: req.file.buffer,
+      originalName: req.file.originalname,
+      performedByUser: req.user,
+    });
+
+    const { notificationsToSend, ...results } = rawResults;
+
+    // Dispatch offer-letter prompt notifications asynchronously without blocking response
+    if (Array.isArray(notificationsToSend) && notificationsToSend.length > 0) {
+      Promise.allSettled(
+        notificationsToSend.map((n) =>
+          createNotification({
+            recipientId: n.userId,
+            type: 'announcement',
+            title: `Action Required: Submit Offer Letter for ${n.companyName}`,
+            message: `Congratulations! The Placement Cell has recorded your placement at ${n.companyName} (${n.jobRole} - ${n.packageText}). Please submit your official offer letter in the "Offer Letter Submission" tab.`,
+            link: '/student?tab=offer_letters',
+          })
+        )
+      ).catch((err) => console.warn('Bulk placement notification warning:', err.message));
+    }
+
+    await logSystemEvent({
+      level: results.failedCount > 0 ? 'warn' : 'info',
+      module: 'placement',
+      action: 'BULK_STUDENTS_MARKED_PLACED',
+      message: `${req.user.name} bulk-updated placement data from '${req.file.originalname}': ${results.placedCount} student(s) marked placed (${results.offersRecordedCount} offer(s)), ${results.unplacedSkippedCount} unplaced skipped, ${results.failedCount} failed.`,
+      req,
+      details: {
+        fileName: req.file.originalname,
+        totalRows: results.totalRows,
+        placedCount: results.placedCount,
+        offersRecordedCount: results.offersRecordedCount,
+        unplacedSkippedCount: results.unplacedSkippedCount,
+        failedCount: results.failedCount,
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Processed ${results.totalRows} row(s): ${results.placedCount} student(s) marked Placed (${results.offersRecordedCount} offer(s) recorded).`,
+      results,
+    });
+  } catch (error) {
+    const status = error.statusCode || 500;
+    return res.status(status).json({ success: false, message: error.message });
   }
 });
 

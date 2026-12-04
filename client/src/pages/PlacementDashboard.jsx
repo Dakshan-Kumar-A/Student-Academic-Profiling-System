@@ -136,6 +136,12 @@ export default function PlacementDashboard({ user }) {
   const [aspirantPlacedFilter, setAspirantPlacedFilter] = useState('all');
   const [aspirantSearch, setAspirantSearch] = useState('');
 
+  // Bulk Placement Excel Upload State
+  const [showBulkPlacementModal, setShowBulkPlacementModal] = useState(false);
+  const [placementExcelFile, setPlacementExcelFile] = useState(null);
+  const [bulkPlacementUploading, setBulkPlacementUploading] = useState(false);
+  const [bulkPlacementResults, setBulkPlacementResults] = useState(null);
+
   // Unwillingness Form Builder State
   const [unwillingnessForm, setUnwillingnessForm] = useState(null);
   const [unwillingnessSubmissions, setUnwillingnessSubmissions] = useState([]);
@@ -611,6 +617,46 @@ export default function PlacementDashboard({ user }) {
       }
     } catch (err) {
       Swal.fire('Error', err.response?.data?.message || 'Failed to mark student placed.', 'error');
+    }
+  };
+
+  // Bulk Mark Placed via Excel Upload
+  const handleBulkPlacementUpload = async (e) => {
+    e.preventDefault();
+    if (!placementExcelFile) {
+      Swal.fire('File Required', 'Please select an Excel (.xlsx, .xls) or CSV file.', 'warning');
+      return;
+    }
+    const formData = new FormData();
+    formData.append('file', placementExcelFile);
+
+    setBulkPlacementUploading(true);
+    setBulkPlacementResults(null);
+    try {
+      const res = await placementAPI.bulkMarkStudentsPlaced(formData);
+      if (res.data.success) {
+        const r = res.data.results;
+        setBulkPlacementResults(r);
+        loadAnalytics();
+        Swal.fire({
+          icon: r.placedCount === 0 ? 'warning' : r.failedCount > 0 ? 'info' : 'success',
+          title: r.placedCount === 0 ? 'No Students Marked Placed' : 'Placement Excel Processed',
+          text: `Rows: ${r.totalRows} | Marked Placed: ${r.placedCount} (${r.offersRecordedCount} offers) | Unplaced Skipped: ${r.unplacedSkippedCount} | Not Found/Errors: ${r.failedCount}`,
+        });
+      }
+    } catch (err) {
+      Swal.fire('Upload Failed', err.response?.data?.message || 'Failed to process placement Excel file.', 'error');
+    } finally {
+      setBulkPlacementUploading(false);
+    }
+  };
+
+  const handleDownloadBulkPlacementTemplate = async () => {
+    try {
+      const res = await placementAPI.downloadBulkPlacementTemplate();
+      triggerBlobDownload(res.data, 'Bulk_Placement_Update_Template.xlsx');
+    } catch (err) {
+      Swal.fire('Download Failed', 'Could not download sample placement template.', 'error');
     }
   };
 
@@ -1412,7 +1458,19 @@ export default function PlacementDashboard({ user }) {
                 </h5>
                 <small className="text-muted">Showing students opted for Placement, ordered by Roll Number by default.</small>
               </div>
-              <div className="d-flex align-items-center gap-2">
+              <div className="d-flex align-items-center gap-2 flex-wrap">
+                <button
+                  className="btn btn-outline-success btn-sm fw-semibold d-flex align-items-center gap-1 shadow-sm"
+                  onClick={() => {
+                    setPlacementExcelFile(null);
+                    setBulkPlacementResults(null);
+                    setShowBulkPlacementModal(true);
+                  }}
+                  title="Upload Excel sheet to bulk match and mark students as Placed"
+                >
+                  <i className="bi bi-cloud-arrow-up-fill"></i>
+                  <span>Upload Placement Excel</span>
+                </button>
                 <button
                   className="btn btn-success btn-sm text-white fw-semibold d-flex align-items-center gap-1 shadow-sm"
                   onClick={() => setShowOfferLettersModal(true)}
@@ -3320,6 +3378,164 @@ export default function PlacementDashboard({ user }) {
                 >
                   {savingVolunteers ? 'Saving...' : 'Save Drive Volunteers'}
                 </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BULK PLACEMENT EXCEL UPLOAD MODAL */}
+      {showBulkPlacementModal && (
+        <div className="modal fade show d-block" style={{ backgroundColor: 'rgba(0,0,0,0.5)', zIndex: 1060 }}>
+          <div className="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable">
+            <div className="modal-content border-0 shadow">
+              <div className="modal-header bg-success text-white">
+                <h5 className="modal-title fw-bold">
+                  <i className="bi bi-file-earmark-excel-fill me-2"></i>Bulk Mark Placed via Excel
+                </h5>
+                <button
+                  type="button"
+                  className="btn-close btn-close-white"
+                  onClick={() => {
+                    setShowBulkPlacementModal(false);
+                    setPlacementExcelFile(null);
+                    setBulkPlacementResults(null);
+                  }}
+                ></button>
+              </div>
+              <div className="modal-body p-4">
+                <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 p-3 bg-light rounded border">
+                  <div>
+                    <h6 className="fw-bold mb-1">Match Existing Students & Update Placement Offers</h6>
+                    <div className="text-muted small">
+                      Matches students by <code>Roll No</code> or <code>College Email</code> and extracts single or multiple offers (Company, Location, Role, On/Off Campus, Offer Type, CTC/Stipend, Duration).
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-success text-nowrap"
+                    onClick={handleDownloadBulkPlacementTemplate}
+                  >
+                    <i className="bi bi-download me-1"></i> Sample Template (.xlsx)
+                  </button>
+                </div>
+
+                <form onSubmit={handleBulkPlacementUpload}>
+                  <div className="mb-3">
+                    <label className="form-label small fw-semibold">Select Placement Excel / CSV File (.xlsx, .xls, .csv)</label>
+                    <input
+                      type="file"
+                      className="form-control"
+                      accept=".xlsx, .xls, .csv"
+                      onChange={(e) => {
+                        setPlacementExcelFile(e.target.files[0] || null);
+                        setBulkPlacementResults(null);
+                      }}
+                      required
+                    />
+                  </div>
+                  <button type="submit" className="btn btn-success w-100 py-2 fw-semibold" disabled={bulkPlacementUploading}>
+                    {bulkPlacementUploading ? (
+                      <span><span className="spinner-border spinner-border-sm me-2"></span>Matching Students & Updating Placements...</span>
+                    ) : (
+                      <span><i className="bi bi-cloud-arrow-up-fill me-2"></i>Upload & Update Placement Data</span>
+                    )}
+                  </button>
+                </form>
+
+                {bulkPlacementResults && (
+                  <div className="mt-4 pt-3 border-top">
+                    <h6 className="fw-bold text-dark mb-3">
+                      <i className="bi bi-clipboard-check me-2 text-success"></i>Placement Import Summary
+                    </h6>
+                    <div className="row g-2 mb-3 text-center">
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-light">
+                          <div className="small text-muted">Total Rows</div>
+                          <div className="fs-5 fw-bold text-dark">{bulkPlacementResults.totalRows ?? 0}</div>
+                        </div>
+                      </div>
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-success-subtle">
+                          <div className="small text-success fw-semibold">Marked Placed</div>
+                          <div className="fs-5 fw-bold text-success">{bulkPlacementResults.placedCount ?? 0}</div>
+                        </div>
+                      </div>
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-secondary-subtle">
+                          <div className="small text-secondary fw-semibold">Unplaced Skipped</div>
+                          <div className="fs-5 fw-bold text-secondary">{bulkPlacementResults.unplacedSkippedCount ?? 0}</div>
+                        </div>
+                      </div>
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-danger-subtle">
+                          <div className="small text-danger fw-semibold">Not Found / Errors</div>
+                          <div className="fs-5 fw-bold text-danger">{bulkPlacementResults.failedCount ?? 0}</div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {Array.isArray(bulkPlacementResults.errors) && bulkPlacementResults.errors.length > 0 && (
+                      <div className="mb-3">
+                        <h6 className="small fw-bold text-danger mb-2">
+                          <i className="bi bi-exclamation-triangle-fill me-1"></i>
+                          Unmatched / Failed Rows ({bulkPlacementResults.errors.length})
+                        </h6>
+                        <div className="table-responsive border rounded" style={{ maxHeight: '180px' }}>
+                          <table className="table table-sm table-hover mb-0 small">
+                            <thead className="table-light sticky-top">
+                              <tr>
+                                <th>Row</th>
+                                <th>Roll No</th>
+                                <th>Email</th>
+                                <th>Reason</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {bulkPlacementResults.errors.map((err, idx) => (
+                                <tr key={idx}>
+                                  <td className="fw-bold">#{err.row}</td>
+                                  <td className="font-monospace">{err.rollNumber || '—'}</td>
+                                  <td>{err.email || '—'}</td>
+                                  <td className="text-danger">{err.reason}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {Array.isArray(bulkPlacementResults.updatedStudents) && bulkPlacementResults.updatedStudents.length > 0 && (
+                      <div>
+                        <h6 className="small fw-bold text-success mb-2">
+                          <i className="bi bi-award-fill me-1"></i>
+                          Updated Placed Students ({bulkPlacementResults.updatedStudents.length})
+                        </h6>
+                        <div className="table-responsive border rounded" style={{ maxHeight: '200px' }}>
+                          <table className="table table-sm table-striped mb-0 small">
+                            <thead className="table-light sticky-top">
+                              <tr>
+                                <th>Roll No</th>
+                                <th>Name</th>
+                                <th>Offers Recorded</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {bulkPlacementResults.updatedStudents.map((st, idx) => (
+                                <tr key={idx}>
+                                  <td className="font-monospace fw-semibold">{st.rollNumber}</td>
+                                  <td>{st.name}</td>
+                                  <td>{st.offersSummary}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>

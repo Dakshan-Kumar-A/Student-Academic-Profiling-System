@@ -133,6 +133,12 @@ export const placementAPI = {
   getVolunteerCandidates: (params) => api.get('/placement/volunteers/candidates', { params }),
   updateDriveVolunteers: (driveId, data) => api.put(`/placement/drives/${driveId}/volunteers`, data),
   markStudentPlaced: (studentId, data) => api.post(`/placement/students/${studentId}/mark-placed`, data),
+  bulkMarkStudentsPlaced: (formData) =>
+    api.post('/placement/students/bulk-mark-placed', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }),
+  downloadBulkPlacementTemplate: () =>
+    api.get('/placement/students/bulk-placement-template', { responseType: 'blob' }),
   getEvaluations: (driveId) => api.get(`/placement/drives/${driveId}/evaluations`),
   updateEvaluation: (driveId, data) => api.put(`/placement/drives/${driveId}/evaluations`, data),
   bulkUpdateEvaluations: (driveId, data) => api.put(`/placement/drives/${driveId}/evaluations/bulk`, data),

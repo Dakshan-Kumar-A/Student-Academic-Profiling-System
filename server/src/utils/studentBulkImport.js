@@ -6,7 +6,7 @@ const { getCanonicalDepartment } = require('./departments');
 const { DEFAULT_STUDENT_TEMP_PASSWORD } = require('./mailer');
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const PLACEHOLDER_VALUES = new Set(['', 'na', 'n/a', 'nil', 'none', 'null', '-', '--', '---', 'not applicable', 'nothing', 'anonymous']);
+const PLACEHOLDER_VALUES = new Set(['', 'na', 'n/a', 'nil', 'nill', 'none', 'null', '-', '--', '---', 'not applicable', 'nothing', 'anonymous', 'zero']);
 
 const COLUMN_ALIASES = {
   name: ['student name', 'name', 'full name', 'student full name'],
@@ -202,7 +202,16 @@ function parseOptionalArrearsCount(rawValue) {
   const val = cleanOptionalText(rawValue);
   if (!val) return 0;
   const lower = val.toLowerCase();
-  if (lower === 'no' || lower === 'zero') return 0;
+  if (
+    lower === 'no' ||
+    lower === 'zero' ||
+    lower === 'nill' ||
+    lower.startsWith('no ') ||
+    lower.includes('no history') ||
+    lower.includes('no arrear')
+  ) {
+    return 0;
+  }
   if (lower === 'yes') return 1;
   const match = val.match(/(\d+)/);
   if (!match) return 0;

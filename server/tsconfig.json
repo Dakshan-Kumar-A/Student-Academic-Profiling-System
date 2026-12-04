@@ -1,8 +1,10 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "module": "preserve",
-    "moduleResolution": "bundler",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "allowJs": true,
+    "noEmit": true,
     "resolveJsonModule": true,
     "types": [
       "node"
@@ -13,6 +15,12 @@
     "outDir": "dist"
   },
   "include": [
+    "src/**/*",
     "**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "uploads"
   ]
 }
