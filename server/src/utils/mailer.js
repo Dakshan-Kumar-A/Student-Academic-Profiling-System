@@ -48,6 +48,9 @@ const getTransporter = async () => {
   return transporter;
 };
 
+// Common initial temporary password for student accounts
+const DEFAULT_STUDENT_TEMP_PASSWORD = 'Kct@123';
+
 // Generate an 8-character secure alphanumeric temporary password
 const generateTempPassword = () => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$';
@@ -206,6 +209,7 @@ const sendPlacementRoundEmail = async ({
 };
 
 module.exports = {
+  DEFAULT_STUDENT_TEMP_PASSWORD,
   generateTempPassword,
   sendTempPasswordEmail,
   sendTicketNotificationEmail,

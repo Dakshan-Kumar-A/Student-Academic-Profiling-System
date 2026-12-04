@@ -623,4 +623,5 @@ module.exports = {
   PlacementPolicy,
   PlacementUnwillingness,
   PlacementOfferLetterForm,
+  computeProfileCompleteness,
 };

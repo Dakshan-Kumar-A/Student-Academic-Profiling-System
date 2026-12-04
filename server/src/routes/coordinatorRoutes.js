@@ -9,7 +9,13 @@ const DepartmentDrive = require('../models/DepartmentDrive');
 const CommunicationMessage = require('../models/CommunicationMessage');
 const SystemLog = require('../models/SystemLog');
 const { protect, authorize } = require('../middleware/auth');
-const { generateTempPassword, sendTempPasswordEmail } = require('../utils/mailer');
+const {
+  DEFAULT_STUDENT_TEMP_PASSWORD,
+  generateTempPassword,
+  sendTempPasswordEmail,
+} = require('../utils/mailer');
+const { processBulkStudentImport } = require('../utils/studentBulkImport');
+const { computeProfileCompleteness } = require('../models');
 const { logSystemEvent } = require('../utils/logger');
 const { createNotification, createBulkNotifications } = require('../services/notificationService');
 const prisma = require('../prisma');
@@ -704,8 +710,8 @@ router.get('/students/:id', async (req, res) => {
 // @route   POST /api/coordinator/students
 // @desc    Add single student (name, rollNumber, email, department) & send 24-hr temp password
 router.post('/students', async (req, res) => {
-  const { name, rollNumber, email, department, section, studentCategory } = req.body;
-  const dept = department || getCoordinatorDept(req);
+  const { name, rollNumber, email, department, section, studentCategory, mentorId } = req.body;
+  const dept = getCanonicalDepartment(department || getCoordinatorDept(req));
 
   if (!name || !rollNumber || !email) {
     return res.status(400).json({
@@ -736,45 +742,60 @@ router.post('/students', async (req, res) => {
       });
     }
 
-    // Generate single-use 24-hr temporary password
-    const tempPassword = generateTempPassword();
+    // Use common initial student temporary password (Kct@123)
+    const tempPassword = DEFAULT_STUDENT_TEMP_PASSWORD;
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(tempPassword, salt);
     const codeHash = await bcrypt.hash(tempPassword, salt);
+    const resolvedMentorId = mentorId ? String(mentorId) : null;
+    const now = new Date();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-    // Create User record
-    const user = new User({
-      name: name.trim(),
-      email: normalizedEmail,
-      password: hashedPassword,
-      role: 'student',
-      rollNumber: cleanRoll,
-      department: dept,
-      status: 'active',
-      mustChangePassword: true,
-      tempPassword: {
-        codeHash,
-        createdAt: new Date(),
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
-        isUsed: false,
-        purpose: 'account_creation',
-      },
-    });
-    await user.save();
-
-    // Create StudentProfile record
-    const profile = new StudentProfile({
-      userId: user._id,
+    const profileData = {
       rollNumber: cleanRoll,
       name: name.trim(),
       email: normalizedEmail,
       department: dept,
       section: section ? section.trim().toUpperCase() : 'A',
       studentCategory: studentCategory || 'Day Scholar',
+      mentorId: resolvedMentorId,
       currentCGPA: 0,
       standingArrearsCount: 0,
+    };
+    profileData.profileCompleteness = computeProfileCompleteness(profileData);
+
+    // Create User and StudentProfile atomically in a database transaction
+    const { user, profile } = await prisma.$transaction(async (tx) => {
+      const createdUser = await tx.user.create({
+        data: {
+          name: name.trim(),
+          email: normalizedEmail,
+          password: hashedPassword,
+          role: 'student',
+          rollNumber: cleanRoll,
+          department: dept,
+          mentorId: resolvedMentorId,
+          status: 'active',
+          mustChangePassword: true,
+          tempPassword: {
+            codeHash,
+            createdAt: now.toISOString(),
+            expiresAt: expiresAt.toISOString(),
+            isUsed: false,
+            purpose: 'account_creation',
+          },
+        },
+      });
+
+      const createdProfile = await tx.studentProfile.create({
+        data: {
+          userId: createdUser.id,
+          ...profileData,
+        },
+      });
+
+      return { user: { ...createdUser, _id: createdUser.id }, profile: { ...createdProfile, _id: createdProfile.id } };
     });
-    await profile.save();
 
     // Dispatch welcome email
     let emailResult = { previewUrl: null };
@@ -944,9 +965,54 @@ router.get('/students/sample-template', (req, res) => {
   try {
     const dept = getCoordinatorDept(req) || 'CSE';
     const sample = [
-      { 'Student Name': 'Aravind Kumar', 'Roll Number': '23CS101', 'Email': 'aravind.23cs@college.edu', 'Department': dept, 'Section': 'A', 'Category': 'Day Scholar' },
-      { 'Student Name': 'Divya R', 'Roll Number': '23CS102', 'Email': 'divya.23cs@college.edu', 'Department': dept, 'Section': 'A', 'Category': 'Hosteller' },
-      { 'Student Name': 'Gokul S', 'Roll Number': '23CS103', 'Email': 'gokul.23cs@college.edu', 'Department': dept, 'Section': 'B', 'Category': 'Day Scholar' },
+      {
+        'Student Name': 'Aravind Kumar',
+        'Roll Number': '23CS101',
+        'Register Number': '711323104001',
+        'College Email': 'aravind.23cs@college.edu',
+        'Department': dept,
+        'Year of Study': '2023-2027',
+        'Section': 'A',
+        'Category': 'Day Scholar',
+        'Phone Number': '9876543210',
+        'CGPA': 8.45,
+        'Standing Arrears': 0,
+        'History Arrears': 0,
+        'Skills': 'Python, React, SQL',
+        'Career Goal': 'Placement',
+      },
+      {
+        'Student Name': 'Divya R',
+        'Roll Number': '23CS102',
+        'Register Number': '711323104002',
+        'College Email': 'divya.23cs@college.edu',
+        'Department': dept,
+        'Year of Study': '2023-2027',
+        'Section': 'A',
+        'Category': 'Hosteller',
+        'Phone Number': '9876543211',
+        'CGPA': 9.10,
+        'Standing Arrears': 0,
+        'History Arrears': 0,
+        'Skills': 'Java, Spring Boot, AWS',
+        'Career Goal': 'Placement',
+      },
+      {
+        'Student Name': 'Gokul S',
+        'Roll Number': '23CS103',
+        'Register Number': '711323104003',
+        'College Email': 'gokul.23cs@college.edu',
+        'Department': dept,
+        'Year of Study': '2023-2027',
+        'Section': 'B',
+        'Category': 'Day Scholar',
+        'Phone Number': '9876543212',
+        'CGPA': 7.65,
+        'Standing Arrears': 1,
+        'History Arrears': 1,
+        'Skills': 'C++, Data Structures',
+        'Career Goal': 'Higher Studies',
+      },
     ];
     const ws = xlsx.utils.json_to_sheet(sample);
     const wb = xlsx.utils.book_new();
@@ -961,143 +1027,77 @@ router.get('/students/sample-template', (req, res) => {
   }
 });
 
+// Helper middleware to return clean 400 validation errors for invalid multer file uploads
+const handleBulkUploadFile = (req, res, next) => {
+  upload.single('file')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: err.message || 'Invalid file upload. Please upload a valid .xlsx, .xls, or .csv file (max 5MB).',
+      });
+    }
+    next();
+  });
+};
+
 // @route   POST /api/coordinator/students/bulk-upload
-// @desc    Bulk create students from Excel (.xlsx/.xls/.csv) with template parsing
-router.post('/students/bulk-upload', upload.single('file'), async (req, res) => {
+// @desc    Bulk create students from Excel (.xlsx/.xls/.csv) with validation, transactions & common temp password
+router.post('/students/bulk-upload', handleBulkUploadFile, async (req, res) => {
   if (!req.file) {
-    return res.status(400).json({ success: false, message: 'Please upload an Excel or CSV file.' });
+    return res.status(400).json({ success: false, message: 'Please upload an Excel (.xlsx, .xls) or CSV file.' });
   }
 
   const dept = req.body.department || getCoordinatorDept(req);
 
   try {
-    const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
-    const sheetName = workbook.SheetNames[0];
-    const sheet = workbook.Sheets[sheetName];
-    const rows = xlsx.utils.sheet_to_json(sheet, { defval: '' });
+    const rawResults = await processBulkStudentImport({
+      fileBuffer: req.file.buffer,
+      originalName: req.file.originalname,
+      defaultDepartment: dept,
+    });
 
-    if (!rows || rows.length === 0) {
-      return res.status(400).json({ success: false, message: 'The uploaded file is empty.' });
-    }
+    const { emailTargets, ...results } = rawResults;
 
-    const results = {
-      totalRows: rows.length,
-      createdCount: 0,
-      skippedCount: 0,
-      createdStudents: [],
-      errors: [],
-    };
-
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const rowNum = i + 2;
-
-      const name = (row.Name || row.name || row['Student Name'] || '').toString().trim();
-      const rollNumber = (row['Roll Number'] || row['Roll No'] || row.RollNumber || row.rollNumber || row['Register Number'] || '').toString().trim().toUpperCase();
-      const email = (row.Email || row.email || '').toString().toLowerCase().trim();
-      const section = (row.Section || row.section || 'A').toString().trim().toUpperCase();
-      const rowDept = (row.Department || row.department || dept).toString().trim();
-      const category = (row.Category || row.studentCategory || 'Day Scholar').toString().trim();
-
-      if (!name || !rollNumber || !email) {
-        results.skippedCount++;
-        results.errors.push({ row: rowNum, rollNumber, email, reason: 'Missing Name, Roll Number, or Email' });
-        continue;
-      }
-
-      // Check existing user email
-      const emailExists = await User.findOne({ email });
-      if (emailExists) {
-        results.skippedCount++;
-        results.errors.push({ row: rowNum, rollNumber, email, reason: 'Email already exists in database.' });
-        continue;
-      }
-
-      // Check existing roll number
-      const rollExists = await StudentProfile.findOne({ rollNumber });
-      if (rollExists) {
-        results.skippedCount++;
-        results.errors.push({ row: rowNum, rollNumber, email, reason: 'Roll number already registered.' });
-        continue;
-      }
-
-      try {
-        const tempPassword = generateTempPassword();
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(tempPassword, salt);
-        const codeHash = await bcrypt.hash(tempPassword, salt);
-
-        const newUser = new User({
-          name,
-          email,
-          password: hashedPassword,
-          role: 'student',
-          rollNumber,
-          department: rowDept,
-          status: 'active',
-          mustChangePassword: true,
-          tempPassword: {
-            codeHash,
-            createdAt: new Date(),
-            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-            isUsed: false,
+    // Dispatch invitation emails asynchronously without failing or blocking import
+    if (Array.isArray(emailTargets) && emailTargets.length > 0) {
+      Promise.allSettled(
+        emailTargets.map((target) =>
+          sendTempPasswordEmail({
+            toEmail: target.toEmail,
+            recipientName: target.recipientName,
+            tempPassword: target.tempPassword,
             purpose: 'account_creation',
-          },
-        });
-        await newUser.save();
-
-        const newProfile = new StudentProfile({
-          userId: newUser._id,
-          rollNumber,
-          name,
-          email,
-          department: rowDept,
-          section,
-          studentCategory: category.toLowerCase().includes('hostel') ? 'Hosteller' : 'Day Scholar',
-        });
-        await newProfile.save();
-
-        // Dispatch temporary password email
-        try {
-          await sendTempPasswordEmail({
-            toEmail: newUser.email,
-            recipientName: newUser.name,
-            tempPassword,
-            purpose: 'account_creation',
-          });
-        } catch (mailErr) {
-          console.warn(`Failed to dispatch email to student ${newUser.email}:`, mailErr.message);
-        }
-
-        results.createdCount++;
-        results.createdStudents.push({
-          name: newUser.name,
-          rollNumber: newUser.rollNumber,
-          email: newUser.email,
-          demoTempPassword: process.env.NODE_ENV !== 'production' ? tempPassword : undefined,
-        });
-      } catch (err) {
-        results.skippedCount++;
-        results.errors.push({ row: rowNum, rollNumber, email, reason: err.message });
-      }
+          })
+        )
+      ).catch((mailErr) => {
+        console.warn('Bulk import email dispatch warning:', mailErr.message);
+      });
     }
 
     await logSystemEvent({
       level: results.errors.length > 0 ? 'warn' : 'info',
       module: 'excel_import',
       action: 'BULK_STUDENT_IMPORT',
-      message: `Bulk student import: ${results.createdCount} created, ${results.skippedCount} skipped from file '${req.file.originalname}'`,
+      message: `Bulk student import: ${results.createdCount} created, ${results.duplicateCount} duplicates, ${results.failedCount} failed from file '${req.file.originalname}'`,
       performedBy: { userId: req.user._id, name: req.user.name, email: req.user.email, role: req.user.role },
       req,
+      details: {
+        fileName: req.file.originalname,
+        totalRows: results.totalRows,
+        createdCount: results.createdCount,
+        duplicateCount: results.duplicateCount,
+        failedCount: results.failedCount,
+      },
     });
 
     return res.status(200).json({
       success: true,
-      message: `Processed ${results.totalRows} rows. Successfully created ${results.createdCount} student accounts.`,
+      message: `Processed ${results.totalRows} record(s): ${results.createdCount} imported, ${results.duplicateCount} duplicate(s), ${results.failedCount} failed.`,
       results,
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    const status = error.statusCode || 500;
+    return res.status(status).json({ success: false, message: error.message });
   }
 });
 

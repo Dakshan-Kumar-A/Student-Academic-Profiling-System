@@ -473,16 +473,23 @@ export default function CoordinatorDashboard({ user }) {
     formData.append('department', dept);
 
     setBulkUploading(true);
+    setBulkResults(null);
     try {
       const res = await coordinatorAPI.bulkUploadStudents(formData);
       if (res.data.success) {
-        setBulkResults(res.data.results);
+        const r = res.data.results;
+        setBulkResults(r);
         loadStudents(1);
         loadAnalytics();
-        Swal.fire('Completed', `Processed ${res.data.results.totalRows} rows. Created ${res.data.results.createdCount} accounts.`, 'success');
+        const hasIssues = (r.duplicateCount || 0) > 0 || (r.failedCount || 0) > 0;
+        Swal.fire({
+          icon: r.createdCount === 0 ? 'warning' : hasIssues ? 'info' : 'success',
+          title: r.createdCount === 0 ? 'No New Students Imported' : 'Bulk Import Processed',
+          text: `Total: ${r.totalRows} | Imported: ${r.createdCount} | Duplicates: ${r.duplicateCount ?? 0} | Failed: ${r.failedCount ?? 0}`,
+        });
       }
     } catch (err) {
-      Swal.fire('Error', err.response?.data?.message || 'Failed to process spreadsheet.', 'error');
+      Swal.fire('Import Failed', err.response?.data?.message || 'Failed to process spreadsheet.', 'error');
     } finally {
       setBulkUploading(false);
     }
@@ -490,8 +497,38 @@ export default function CoordinatorDashboard({ user }) {
 
   const downloadStudentTemplate = () => {
     const sample = [
-      { 'Student Name': 'Aravind Kumar', 'Roll Number': '23CS101', 'Email': 'aravind.23cs@college.edu', 'Department': dept, 'Section': 'A', 'Category': 'Day Scholar' },
-      { 'Student Name': 'Divya R', 'Roll Number': '23CS102', 'Email': 'divya.23cs@college.edu', 'Department': dept, 'Section': 'A', 'Category': 'Hosteller' },
+      {
+        'Student Name': 'Aravind Kumar',
+        'Roll Number': '23CS101',
+        'Register Number': '711323104001',
+        'College Email': 'aravind.23cs@college.edu',
+        'Department': dept,
+        'Year of Study': '2023-2027',
+        'Section': 'A',
+        'Category': 'Day Scholar',
+        'Phone Number': '9876543210',
+        'CGPA': 8.45,
+        'Standing Arrears': 0,
+        'History Arrears': 0,
+        'Skills': 'Python, React, SQL',
+        'Career Goal': 'Placement',
+      },
+      {
+        'Student Name': 'Divya R',
+        'Roll Number': '23CS102',
+        'Register Number': '711323104002',
+        'College Email': 'divya.23cs@college.edu',
+        'Department': dept,
+        'Year of Study': '2023-2027',
+        'Section': 'A',
+        'Category': 'Hosteller',
+        'Phone Number': '9876543211',
+        'CGPA': 9.10,
+        'Standing Arrears': 0,
+        'History Arrears': 0,
+        'Skills': 'Java, Spring Boot, AWS',
+        'Career Goal': 'Placement',
+      },
     ];
     const ws = XLSX.utils.json_to_sheet(sample);
     const wb = XLSX.utils.book_new();
@@ -1843,7 +1880,11 @@ export default function CoordinatorDashboard({ user }) {
                   </button>
                   <button
                     className="btn btn-outline-primary btn-sm"
-                    onClick={() => setShowBulkStudentModal(true)}
+                    onClick={() => {
+                      setExcelFile(null);
+                      setBulkResults(null);
+                      setShowBulkStudentModal(true);
+                    }}
                   >
                     <i className="bi bi-cloud-arrow-up me-1"></i> Bulk Excel Import
                   </button>
@@ -3816,37 +3857,169 @@ export default function CoordinatorDashboard({ user }) {
 
       {/* MODAL: BULK STUDENT IMPORT */}
       {showBulkStudentModal && (
-        <div className="modal fade show d-block" style={{ backgroundColor: 'rgba(0,0,0,0.5)' }}>
-          <div className="modal-dialog modal-dialog-centered modal-lg">
+        <div className="modal fade show d-block" style={{ backgroundColor: 'rgba(0,0,0,0.5)', zIndex: 1060 }}>
+          <div className="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable">
             <div className="modal-content border-0 shadow">
               <div className="modal-header bg-success text-white">
-                <h5 className="modal-title fw-bold">Bulk Student Onboarding</h5>
-                <button type="button" className="btn-close btn-close-white" onClick={() => setShowBulkStudentModal(false)}></button>
+                <h5 className="modal-title fw-bold">
+                  <i className="bi bi-file-earmark-spreadsheet-fill me-2"></i>Bulk Student Onboarding
+                </h5>
+                <button
+                  type="button"
+                  className="btn-close btn-close-white"
+                  onClick={() => {
+                    setShowBulkStudentModal(false);
+                    setExcelFile(null);
+                    setBulkResults(null);
+                  }}
+                ></button>
               </div>
               <div className="modal-body p-4">
-                <div className="d-flex justify-content-between align-items-center mb-3 p-3 bg-light rounded border">
+                <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 p-3 bg-light rounded border">
                   <div>
                     <h6 className="fw-bold mb-1">Standard Spreadsheet Template</h6>
-                    <span className="text-muted small">Columns: <code>Student Name</code>, <code>Roll Number</code>, <code>Email</code>, <code>Section</code>, <code>Category</code></span>
+                    <div className="text-muted small">
+                      Mandatory: <code>Student Name</code>, <code>College Email</code>, <code>Roll Number</code> / <code>Register Number</code>
+                    </div>
+                    <div className="text-muted small">
+                      Optional: <code>Department</code>, <code>Year of Study</code>, <code>Section</code>, <code>Category</code>, <code>Phone Number</code>, <code>CGPA</code>, <code>Standing Arrears</code>, <code>Skills</code>, <code>Career Goal</code>
+                    </div>
+                    <div className="text-primary small mt-1">
+                      <i className="bi bi-key-fill me-1"></i>Initial temporary password: <code>Kct@123</code> (student must change on first login)
+                    </div>
                   </div>
-                  <button className="btn btn-sm btn-outline-success" onClick={downloadStudentTemplate}>
-                    Download Template (.xlsx)
+                  <button type="button" className="btn btn-sm btn-outline-success text-nowrap" onClick={downloadStudentTemplate}>
+                    <i className="bi bi-download me-1"></i> Download Template (.xlsx)
                   </button>
                 </div>
+
                 <form onSubmit={handleBulkStudentUpload}>
                   <div className="mb-3">
+                    <label className="form-label small fw-semibold">Select Excel / CSV File (.xlsx, .xls, .csv)</label>
                     <input
                       type="file"
                       className="form-control"
                       accept=".xlsx, .xls, .csv"
-                      onChange={(e) => setExcelFile(e.target.files[0])}
+                      onChange={(e) => {
+                        setExcelFile(e.target.files[0] || null);
+                        setBulkResults(null);
+                      }}
                       required
                     />
                   </div>
-                  <button type="submit" className="btn btn-success w-100 py-2" disabled={bulkUploading}>
-                    {bulkUploading ? 'Uploading...' : 'Upload & Onboard'}
+                  <button type="submit" className="btn btn-success w-100 py-2 fw-semibold" disabled={bulkUploading}>
+                    {bulkUploading ? (
+                      <span><span className="spinner-border spinner-border-sm me-2"></span>Validating & Importing Students...</span>
+                    ) : (
+                      <span><i className="bi bi-cloud-arrow-up me-2"></i>Upload & Onboard</span>
+                    )}
                   </button>
                 </form>
+
+                {/* Import Summary & Row-Level Error Report */}
+                {bulkResults && (
+                  <div className="mt-4 pt-3 border-top">
+                    <h6 className="fw-bold text-dark mb-3">
+                      <i className="bi bi-clipboard-data me-2 text-primary"></i>Import Summary
+                    </h6>
+                    <div className="row g-2 mb-3 text-center">
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-light">
+                          <div className="small text-muted">Total Records</div>
+                          <div className="fs-5 fw-bold text-dark">{bulkResults.totalRows ?? 0}</div>
+                        </div>
+                      </div>
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-success-subtle">
+                          <div className="small text-success fw-semibold">Imported</div>
+                          <div className="fs-5 fw-bold text-success">{bulkResults.createdCount ?? 0}</div>
+                        </div>
+                      </div>
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-warning-subtle">
+                          <div className="small text-warning-emphasis fw-semibold">Duplicates</div>
+                          <div className="fs-5 fw-bold text-warning-emphasis">{bulkResults.duplicateCount ?? 0}</div>
+                        </div>
+                      </div>
+                      <div className="col-6 col-md-3">
+                        <div className="p-2 rounded border bg-danger-subtle">
+                          <div className="small text-danger fw-semibold">Failed</div>
+                          <div className="fs-5 fw-bold text-danger">{bulkResults.failedCount ?? 0}</div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {Array.isArray(bulkResults.errors) && bulkResults.errors.length > 0 && (
+                      <div className="mb-3">
+                        <h6 className="small fw-bold text-danger mb-2">
+                          <i className="bi bi-exclamation-triangle-fill me-1"></i>
+                          Row-Level Validation & Duplicate Errors ({bulkResults.errors.length})
+                        </h6>
+                        <div className="table-responsive border rounded" style={{ maxHeight: '220px' }}>
+                          <table className="table table-sm table-hover mb-0 small">
+                            <thead className="table-light sticky-top">
+                              <tr>
+                                <th>Row</th>
+                                <th>Roll / Reg No</th>
+                                <th>Email</th>
+                                <th>Type</th>
+                                <th>Reason</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {bulkResults.errors.map((err, idx) => (
+                                <tr key={idx}>
+                                  <td className="fw-bold">#{err.row}</td>
+                                  <td className="font-monospace">{err.rollNumber || err.registerNumber || '—'}</td>
+                                  <td>{err.email || '—'}</td>
+                                  <td>
+                                    <span className={`badge ${err.type === 'duplicate' ? 'bg-warning text-dark' : 'bg-danger'}`}>
+                                      {err.type === 'duplicate' ? 'Duplicate' : 'Validation'}
+                                    </span>
+                                  </td>
+                                  <td className="text-danger">{err.reason}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {Array.isArray(bulkResults.createdStudents) && bulkResults.createdStudents.length > 0 && (
+                      <div>
+                        <h6 className="small fw-bold text-success mb-2">
+                          <i className="bi bi-check-circle-fill me-1"></i>
+                          Successfully Imported Students ({bulkResults.createdStudents.length})
+                        </h6>
+                        <div className="table-responsive border rounded" style={{ maxHeight: '180px' }}>
+                          <table className="table table-sm table-striped mb-0 small">
+                            <thead className="table-light sticky-top">
+                              <tr>
+                                <th>Roll No</th>
+                                <th>Name</th>
+                                <th>Email</th>
+                                <th>Batch</th>
+                                <th>CGPA</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {bulkResults.createdStudents.map((st, idx) => (
+                                <tr key={idx}>
+                                  <td className="font-monospace fw-semibold">{st.rollNumber}</td>
+                                  <td>{st.name}</td>
+                                  <td>{st.email}</td>
+                                  <td>{st.batch || '—'}</td>
+                                  <td>{st.currentCGPA ?? 0}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
