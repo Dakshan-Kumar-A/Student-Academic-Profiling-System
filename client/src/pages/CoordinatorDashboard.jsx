@@ -3879,10 +3879,10 @@ export default function CoordinatorDashboard({ user }) {
                   <div>
                     <h6 className="fw-bold mb-1">Standard Spreadsheet Template</h6>
                     <div className="text-muted small">
-                      Mandatory: <code>Student Name</code>, <code>College Email</code>, <code>Roll Number</code> / <code>Register Number</code>
+                      Mandatory: <code>Name</code>, <code>College Email</code>, <code>Roll No</code>
                     </div>
                     <div className="text-muted small">
-                      Optional: <code>Department</code>, <code>Year of Study</code>, <code>Section</code>, <code>Category</code>, <code>Phone Number</code>, <code>CGPA</code>, <code>Standing Arrears</code>, <code>Skills</code>, <code>Career Goal</code>
+                      Optional (auto-imported if present, otherwise filled by student): <code>Section</code>, <code>Personal email</code>, <code>Mobile number</code>, <code>Career path</code>, <code>Current CGPA</code>, <code>History/Active Arrears</code>, <code>Preferred Domain</code>, <code>Resume</code>, <code>GitHub / LinkedIn / Portfolio</code>, <code>Achievements / Certifications</code>, <code>Project Links</code>, <code>Skills</code>
                     </div>
                     <div className="text-primary small mt-1">
                       <i className="bi bi-key-fill me-1"></i>Initial temporary password: <code>Kct@123</code> (student must change on first login)

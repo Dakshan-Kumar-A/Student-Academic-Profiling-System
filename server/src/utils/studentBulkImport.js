@@ -6,16 +6,11 @@ const { getCanonicalDepartment } = require('./departments');
 const { DEFAULT_STUDENT_TEMP_PASSWORD } = require('./mailer');
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const VALID_CAREER_GOALS = {
-  placement: 'Placement',
-  'higher studies': 'Higher Studies',
-  entrepreneurship: 'Entrepreneurship',
-  undecided: 'Undecided',
-};
+const PLACEHOLDER_VALUES = new Set(['', 'na', 'n/a', 'nil', 'none', 'null', '-', '--', '---', 'not applicable', 'nothing', 'anonymous']);
 
 const COLUMN_ALIASES = {
   name: ['student name', 'name', 'full name', 'student full name'],
-  email: ['college email id', 'college email', 'institutional email', 'email id', 'email address', 'email', 'mail'],
+  email: ['college email id', 'college email', 'institutional email', 'official email', 'email id', 'email address', 'email', 'mail'],
   rollNumber: ['roll number', 'roll no', 'rollno', 'roll'],
   registerNumber: ['register number', 'register no', 'reg number', 'reg no', 'registration number', 'regno'],
   department: ['department', 'dept', 'branch'],
@@ -23,24 +18,71 @@ const COLUMN_ALIASES = {
   batch: ['batch', 'academic batch', 'year of study', 'study year', 'year'],
   studentCategory: ['category', 'student category', 'accommodation', 'hostel day scholar'],
   hostelName: ['hostel name', 'hostel'],
-  mobileNumber: ['phone number', 'phone', 'mobile number', 'mobile', 'contact number', 'contact', 'phone no', 'mobile no'],
+  mobileNumber: ['mobile number', 'phone number', 'phone', 'mobile', 'contact number', 'contact', 'phone no', 'mobile no'],
   personalEmail: ['personal email', 'alternate email', 'personal mail'],
   gender: ['gender', 'sex'],
   dob: ['dob', 'date of birth', 'birth date'],
   residentialAddress: ['residential address', 'address', 'permanent address'],
   distanceFromCollege: ['distance from college', 'distance to college', 'distance'],
-  currentCGPA: ['cgpa', 'current cgpa', 'overall cgpa'],
-  standingArrearsCount: ['standing arrears', 'active arrears', 'current arrears', 'arrears'],
-  historyArrearsCount: ['history arrears', 'history of arrears', 'total arrears'],
+  currentCGPA: ['current cgpa number required', 'current cgpa', 'cgpa', 'overall cgpa'],
+  standingArrearsCount: ['current active arrears', 'standing arrears', 'active arrears', 'current arrears', 'arrears'],
+  historyArrearsCount: ['current history of arrears', 'history of arrears', 'history arrears', 'total arrears'],
   clearedArrearsCount: ['cleared arrears'],
-  skills: ['skills', 'technical skills', 'programming languages', 'skill set'],
-  domainInterest: ['domain interest', 'domain', 'area of interest', 'technical domain'],
-  careerGoal: ['career goal', 'primary career goal', 'goal'],
+  skills: [
+    'skills',
+    'technical skills',
+    'programming languages',
+    'skill set',
+    'which skills would you like to upskill for upcoming placement drives',
+  ],
+  trainingRequested: [
+    'any additional skills or training you would like the placement cell to organize',
+    'additional skills',
+    'training requested',
+  ],
+  domainInterest: ['preferred domain job', 'preferred domain', 'domain interest', 'domain', 'area of interest', 'technical domain'],
+  careerGoal: [
+    'which career path are you choosing after graduation choice required',
+    'which career path are you choosing after graduation',
+    'career path',
+    'career goal',
+    'primary career goal',
+    'goal',
+  ],
+  resumeUrl: ['resume upload file upload pdf only', 'resume upload', 'resume url', 'resume link', 'resume'],
+  githubProfile: ['github profile link', 'github profile', 'github link', 'github'],
+  linkedinProfile: ['linkedin profile link', 'linkedin profile', 'linkedin link', 'linkedin'],
+  portfolioUrl: ['portfolio website optional', 'portfolio website', 'portfolio link', 'portfolio'],
+  achievementsCertifications: [
+    'achivement internships certification publication',
+    'achievement internships certification publication',
+    'achievements internships certifications',
+    'certifications',
+    'achievements',
+  ],
+  projectLinks: ['project repository project links', 'project repository', 'project links', 'projects'],
   mentorEmail: ['mentor email', 'assigned mentor email', 'faculty mentor email'],
 };
 
+const FUZZY_PREFIX_RULES = [
+  ['careerGoal', ['which career path', 'career path']],
+  ['currentCGPA', ['current cgpa']],
+  ['historyArrearsCount', ['history of arrears']],
+  ['standingArrearsCount', ['active arrears', 'standing arrears']],
+  ['domainInterest', ['preferred domain']],
+  ['resumeUrl', ['resume upload']],
+  ['githubProfile', ['github profile']],
+  ['linkedinProfile', ['linkedin profile']],
+  ['portfolioUrl', ['portfolio website']],
+  ['achievementsCertifications', ['achivement', 'achievement', 'certification publication']],
+  ['projectLinks', ['project repository', 'project links']],
+  ['skills', ['which skills would you like to upskill']],
+  ['trainingRequested', ['any additional skills or training']],
+];
+
 function normalizeHeader(header) {
   return String(header || '')
+    .replace(/\u00a0/g, ' ')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
@@ -49,10 +91,12 @@ function normalizeHeader(header) {
 
 function buildHeaderLookup(rawHeaders = []) {
   const normalizedToRaw = new Map();
+  const normalizedList = [];
   rawHeaders.forEach((raw) => {
     const norm = normalizeHeader(raw);
     if (norm && !normalizedToRaw.has(norm)) {
       normalizedToRaw.set(norm, raw);
+      normalizedList.push({ norm, raw });
     }
   });
 
@@ -65,6 +109,15 @@ function buildHeaderLookup(rawHeaders = []) {
       }
     }
   }
+
+  for (const [field, prefixes] of FUZZY_PREFIX_RULES) {
+    if (fieldToRawKey[field]) continue;
+    const match = normalizedList.find((item) => prefixes.some((p) => item.norm.includes(p)));
+    if (match) {
+      fieldToRawKey[field] = match.raw;
+    }
+  }
+
   return fieldToRawKey;
 }
 
@@ -76,7 +129,13 @@ function getRawCell(row, fieldToRawKey, field) {
 }
 
 function getTrimmedCell(row, fieldToRawKey, field) {
-  return String(getRawCell(row, fieldToRawKey, field)).trim();
+  return String(getRawCell(row, fieldToRawKey, field)).replace(/\u00a0/g, ' ').trim();
+}
+
+function cleanOptionalText(val) {
+  const trimmed = String(val || '').replace(/\u00a0/g, ' ').trim();
+  if (PLACEHOLDER_VALUES.has(trimmed.toLowerCase())) return '';
+  return trimmed;
 }
 
 function isRowCompletelyEmpty(row) {
@@ -84,94 +143,147 @@ function isRowCompletelyEmpty(row) {
 }
 
 function normalizeBatch(rawValue) {
-  if (!rawValue) return { valid: true, value: '2023-2027' };
-  const val = String(rawValue).trim();
+  const val = cleanOptionalText(rawValue);
+  if (!val) return '2023-2027';
   if (/^\d{4}\s*-\s*\d{4}$/.test(val)) {
-    return { valid: true, value: val.replace(/\s+/g, '') };
+    return val.replace(/\s+/g, '');
   }
-
   const lower = val.toLowerCase().replace(/\s+/g, ' ');
-  if (/^(1|1st|i|first)(\s*year)?$/.test(lower)) return { valid: true, value: '2026-2030' };
-  if (/^(2|2nd|ii|second)(\s*year)?$/.test(lower)) return { valid: true, value: '2025-2029' };
-  if (/^(3|3rd|iii|third)(\s*year)?$/.test(lower)) return { valid: true, value: '2024-2028' };
-  if (/^(4|4th|iv|fourth|final)(\s*year)?$/.test(lower)) return { valid: true, value: '2023-2027' };
-
-  return { valid: false, error: `Invalid Year of Study / Batch '${val}'. Use '1'-'4' or 'YYYY-YYYY' (e.g. 2023-2027).` };
+  if (/^(1|1st|i|first)(\s*year)?$/.test(lower)) return '2026-2030';
+  if (/^(2|2nd|ii|second)(\s*year)?$/.test(lower)) return '2025-2029';
+  if (/^(3|3rd|iii|third)(\s*year)?$/.test(lower)) return '2024-2028';
+  if (/^(4|4th|iv|fourth|final)(\s*year)?$/.test(lower)) return '2023-2027';
+  return '2023-2027';
 }
 
 function normalizeCategory(rawValue) {
-  if (!rawValue) return { valid: true, value: 'Day Scholar' };
-  const lower = String(rawValue).trim().toLowerCase();
-  if (lower.includes('hostel')) return { valid: true, value: 'Hosteller' };
-  if (lower.includes('day')) return { valid: true, value: 'Day Scholar' };
-  return { valid: false, error: `Invalid Category '${rawValue}'. Must be 'Day Scholar' or 'Hosteller'.` };
+  const val = cleanOptionalText(rawValue);
+  if (!val) return 'Day Scholar';
+  return val.toLowerCase().includes('hostel') ? 'Hosteller' : 'Day Scholar';
 }
 
-function parseNonNegativeInt(rawValue, label) {
-  if (rawValue === '' || rawValue === undefined || rawValue === null) {
-    return { valid: true, value: 0 };
+function normalizeCareerGoal(rawValue) {
+  const val = cleanOptionalText(rawValue);
+  if (!val) return 'Undecided';
+  const lower = val.toLowerCase();
+  if (lower.includes('place') || lower.includes('job') || lower.includes('campus') || lower.includes('work')) {
+    return 'Placement';
   }
-  const str = String(rawValue).trim();
-  if (!/^\d+$/.test(str)) {
-    return { valid: false, error: `Invalid ${label} '${str}'. Must be a whole number >= 0.` };
+  if (
+    lower.includes('higher') ||
+    lower.includes('study') ||
+    lower.includes('studies') ||
+    lower.includes('mtech') ||
+    lower.includes('m.tech') ||
+    lower.includes('mba') ||
+    lower.includes('ms') ||
+    lower.includes('phd') ||
+    lower.includes('abroad')
+  ) {
+    return 'Higher Studies';
   }
-  return { valid: true, value: parseInt(str, 10) };
+  if (lower.includes('entrepreneur') || lower.includes('startup') || lower.includes('business') || lower.includes('self')) {
+    return 'Entrepreneurship';
+  }
+  return 'Undecided';
 }
 
-function parseExcelDate(rawValue) {
-  if (rawValue === '' || rawValue === undefined || rawValue === null) {
-    return { valid: true, value: null };
-  }
+function parseOptionalCGPA(rawValue) {
+  const val = cleanOptionalText(rawValue);
+  if (!val) return 0;
+  const match = val.match(/(\d+(?:\.\d+)?)/);
+  if (!match) return 0;
+  const num = parseFloat(match[1]);
+  if (!Number.isFinite(num) || num < 0 || num > 10) return 0;
+  return Number(num.toFixed(2));
+}
+
+function parseOptionalArrearsCount(rawValue) {
+  const val = cleanOptionalText(rawValue);
+  if (!val) return 0;
+  const lower = val.toLowerCase();
+  if (lower === 'no' || lower === 'zero') return 0;
+  if (lower === 'yes') return 1;
+  const match = val.match(/(\d+)/);
+  if (!match) return 0;
+  const num = parseInt(match[1], 10);
+  return Number.isFinite(num) && num >= 0 ? num : 0;
+}
+
+function parseOptionalPhone(rawValue) {
+  const val = cleanOptionalText(rawValue);
+  if (!val) return '';
+  const digits = val.replace(/[\s\-()]/g, '').replace(/^\+91/, '').replace(/^\+/, '');
+  if (/^\d{10,15}$/.test(digits)) return digits;
+  return val;
+}
+
+function parseOptionalEmail(rawValue) {
+  const val = cleanOptionalText(rawValue).toLowerCase();
+  if (!val) return '';
+  return EMAIL_REGEX.test(val) ? val : '';
+}
+
+function parseExcelDateOptional(rawValue) {
+  if (rawValue === '' || rawValue === undefined || rawValue === null) return null;
   if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
     const parsedCode = xlsx.SSF.parse_date_code(rawValue);
     if (parsedCode && parsedCode.y >= 1950 && parsedCode.y <= 2020) {
-      return { valid: true, value: new Date(Date.UTC(parsedCode.y, parsedCode.m - 1, parsedCode.d)) };
+      return new Date(Date.UTC(parsedCode.y, parsedCode.m - 1, parsedCode.d));
     }
-    return { valid: false, error: `Invalid Date of Birth serial value '${rawValue}'.` };
+    return null;
   }
+  const str = cleanOptionalText(rawValue);
+  if (!str) return null;
 
-  const str = String(rawValue).trim();
   let dateObj = null;
-
   const dmyMatch = str.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
   if (dmyMatch) {
     const day = parseInt(dmyMatch[1], 10);
     const month = parseInt(dmyMatch[2], 10);
     const year = parseInt(dmyMatch[3], 10);
     if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      dateObj = new Date(Date.UTC(year, month - 1, day));
-      if (dateObj.getUTCFullYear() !== year || dateObj.getUTCMonth() !== month - 1 || dateObj.getUTCDate() !== day) {
-        dateObj = null;
+      const candidate = new Date(Date.UTC(year, month - 1, day));
+      if (candidate.getUTCFullYear() === year && candidate.getUTCMonth() === month - 1 && candidate.getUTCDate() === day) {
+        dateObj = candidate;
       }
     }
   } else {
     const parsed = new Date(str);
-    if (!isNaN(parsed.getTime())) {
-      dateObj = parsed;
-    }
+    if (!isNaN(parsed.getTime())) dateObj = parsed;
   }
 
-  if (!dateObj || isNaN(dateObj.getTime())) {
-    return { valid: false, error: `Invalid Date of Birth '${str}'. Use YYYY-MM-DD or DD/MM/YYYY.` };
-  }
+  if (!dateObj || isNaN(dateObj.getTime())) return null;
   const yr = dateObj.getUTCFullYear();
-  if (yr < 1950 || yr > 2020) {
-    return { valid: false, error: `Date of Birth '${str}' year must be between 1950 and 2020.` };
-  }
-  return { valid: true, value: dateObj };
+  return yr >= 1950 && yr <= 2020 ? dateObj : null;
 }
 
 function parseSkills(rawValue) {
-  if (!rawValue) return [];
-  return String(rawValue)
-    .split(/[,;|]/)
+  const val = cleanOptionalText(rawValue);
+  if (!val) return [];
+  return val
+    .split(/[,;\n|]/)
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => s && !PLACEHOLDER_VALUES.has(s.toLowerCase()));
+}
+
+function parseListItems(rawValue) {
+  const val = cleanOptionalText(rawValue);
+  if (!val) return [];
+  return val
+    .split(/[;\n|]|,\s*(?=https?:\/\/)/i)
+    .flatMap((part) => (part.includes('http') ? [part.trim()] : part.split(',').map((x) => x.trim())))
+    .filter((item) => item && !PLACEHOLDER_VALUES.has(item.toLowerCase()));
+}
+
+function isLikelyUrl(val) {
+  return /^https?:\/\//i.test(val) || /^www\./i.test(val);
 }
 
 /**
  * Parse, validate, and import students from an uploaded Excel/CSV buffer.
- * Uses per-student database transactions and the common student temp password (Kct@123).
+ * Mandatory fields per row: Name, College Email, Roll Number (or Register Number).
+ * All other columns are optional and mapped directly to StudentProfile fields.
  */
 async function processBulkStudentImport({ fileBuffer, originalName, defaultDepartment }) {
   let workbook;
@@ -193,20 +305,24 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
   const sheet = workbook.Sheets[sheetName];
   const headerMatrix = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: '' });
 
-  if (!headerMatrix || headerMatrix.length === 0 || headerMatrix[0].every((c) => String(c || '').trim() === '')) {
+  if (!headerMatrix || headerMatrix.length === 0 || headerMatrix[0].every((c) => String(c || '').replace(/\u00a0/g, ' ').trim() === '')) {
     const err = new Error('The uploaded file is empty.');
     err.statusCode = 400;
     throw err;
   }
 
-  const rawHeaders = headerMatrix[0].map((h) => String(h || '').trim()).filter(Boolean);
+  const rawRows = xlsx.utils.sheet_to_json(sheet, { defval: '' });
+  const rawHeaders =
+    rawRows.length > 0
+      ? Object.keys(rawRows[0])
+      : headerMatrix[0].map((h) => String(h || '')).filter((h) => normalizeHeader(h) !== '');
   const fieldToRawKey = buildHeaderLookup(rawHeaders);
 
   const missingColumns = [];
-  if (!fieldToRawKey.name) missingColumns.push('Student Name');
+  if (!fieldToRawKey.name) missingColumns.push('Name');
   if (!fieldToRawKey.email) missingColumns.push('College Email');
   if (!fieldToRawKey.rollNumber && !fieldToRawKey.registerNumber) {
-    missingColumns.push('Roll Number (or Register Number)');
+    missingColumns.push('Roll No');
   }
 
   if (missingColumns.length > 0) {
@@ -215,7 +331,6 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
     throw err;
   }
 
-  const rawRows = xlsx.utils.sheet_to_json(sheet, { defval: '' });
   const indexedRows = rawRows
     .map((row, idx) => ({ row, excelRowNum: idx + 2 }))
     .filter(({ row }) => !isRowCompletelyEmpty(row));
@@ -226,7 +341,6 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
     throw err;
   }
 
-  // Preload existing identifiers & mentors for fast duplicate/reference validation
   const [existingUsers, existingProfiles, existingMentors] = await Promise.all([
     prisma.user.findMany({ select: { email: true, rollNumber: true } }),
     prisma.studentProfile.findMany({ select: { email: true, rollNumber: true, registerNumber: true } }),
@@ -285,17 +399,18 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
 
   for (const { row, excelRowNum } of indexedRows) {
     const name = getTrimmedCell(row, fieldToRawKey, 'name');
-    const email = getTrimmedCell(row, fieldToRawKey, 'email').toLowerCase();
+    const rawEmail = getTrimmedCell(row, fieldToRawKey, 'email').toLowerCase();
+    const email = rawEmail === 'anonymous' ? '' : rawEmail;
     const rawRoll = getTrimmedCell(row, fieldToRawKey, 'rollNumber').toUpperCase();
     const rawRegister = getTrimmedCell(row, fieldToRawKey, 'registerNumber').toUpperCase();
     const rollNumber = rawRoll || rawRegister;
     const registerNumber = rawRegister;
 
-    // 1. Mandatory row values
+    // 1. Only Name, College Email, and Roll Number are mandatory
     const missingFields = [];
-    if (!name) missingFields.push('Student Name');
+    if (!name) missingFields.push('Name');
     if (!email) missingFields.push('College Email');
-    if (!rollNumber) missingFields.push('Roll Number / Register Number');
+    if (!rollNumber) missingFields.push('Roll No');
 
     if (missingFields.length > 0) {
       recordError({
@@ -310,7 +425,6 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
       continue;
     }
 
-    // 2. Email format
     if (!EMAIL_REGEX.test(email)) {
       recordError({
         rowNum: excelRowNum,
@@ -319,12 +433,12 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
         registerNumber,
         email,
         type: 'validation',
-        reason: `Invalid email format '${email}'.`,
+        reason: `Invalid college email format '${email}'.`,
       });
       continue;
     }
 
-    // 3. In-file & DB duplicate checks
+    // 2. Duplicate checks (in-file and database)
     if (seenEmails.has(email)) {
       recordError({
         rowNum: excelRowNum,
@@ -358,7 +472,7 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
         registerNumber,
         email,
         type: 'duplicate',
-        reason: `Duplicate Roll/Register Number '${rollNumber}' (already present at row ${seenRolls.get(rollNumber)}).`,
+        reason: `Duplicate Roll No '${rollNumber}' (already present at row ${seenRolls.get(rollNumber)}).`,
       });
       continue;
     }
@@ -370,7 +484,7 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
         registerNumber,
         email,
         type: 'duplicate',
-        reason: `Roll Number '${rollNumber}' already exists in database.`,
+        reason: `Roll No '${rollNumber}' already exists in database.`,
       });
       continue;
     }
@@ -400,125 +514,92 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
       continue;
     }
 
-    // Reserve identifiers for subsequent rows in this upload
     seenEmails.set(email, excelRowNum);
     seenRolls.set(rollNumber, excelRowNum);
     if (registerNumber) seenRegisters.set(registerNumber, excelRowNum);
 
-    // 4. Optional fields & format validation
-    const rowValidationErrors = [];
-
-    const rawDept = getTrimmedCell(row, fieldToRawKey, 'department') || defaultDepartment;
+    // 3. Map all optional Excel fields directly (non-blocking, student fills remaining fields later)
+    const rawDept = cleanOptionalText(getRawCell(row, fieldToRawKey, 'department')) || defaultDepartment || 'Computer Science and Engineering';
     const department = getCanonicalDepartment(rawDept);
-    if (!department) {
-      rowValidationErrors.push('Department is missing.');
-    }
 
-    const section = (getTrimmedCell(row, fieldToRawKey, 'section') || 'A').toUpperCase();
-    const batchRes = normalizeBatch(getTrimmedCell(row, fieldToRawKey, 'batch'));
-    if (!batchRes.valid) rowValidationErrors.push(batchRes.error);
+    const sectionVal = cleanOptionalText(getRawCell(row, fieldToRawKey, 'section')).toUpperCase() || 'A';
+    const batchVal = normalizeBatch(getRawCell(row, fieldToRawKey, 'batch'));
+    const categoryVal = normalizeCategory(getRawCell(row, fieldToRawKey, 'studentCategory'));
+    const mobileNumber = parseOptionalPhone(getRawCell(row, fieldToRawKey, 'mobileNumber'));
+    const personalEmail = parseOptionalEmail(getRawCell(row, fieldToRawKey, 'personalEmail'));
+    const gender = cleanOptionalText(getRawCell(row, fieldToRawKey, 'gender'));
+    const hostelName = cleanOptionalText(getRawCell(row, fieldToRawKey, 'hostelName'));
+    const residentialAddress = cleanOptionalText(getRawCell(row, fieldToRawKey, 'residentialAddress'));
+    const dob = parseExcelDateOptional(getRawCell(row, fieldToRawKey, 'dob'));
 
-    const catRes = normalizeCategory(getTrimmedCell(row, fieldToRawKey, 'studentCategory'));
-    if (!catRes.valid) rowValidationErrors.push(catRes.error);
+    const rawDist = cleanOptionalText(getRawCell(row, fieldToRawKey, 'distanceFromCollege'));
+    const parsedDist = rawDist ? Number(rawDist) : 0;
+    const distanceFromCollege = Number.isFinite(parsedDist) && parsedDist >= 0 ? parsedDist : 0;
 
-    const rawPhone = getTrimmedCell(row, fieldToRawKey, 'mobileNumber');
-    let mobileNumber = '';
-    if (rawPhone) {
-      const digits = rawPhone.replace(/[\s\-()]/g, '').replace(/^\+91/, '').replace(/^\+/, '');
-      if (!/^\d{10,15}$/.test(digits)) {
-        rowValidationErrors.push(`Invalid Phone Number '${rawPhone}'. Must contain 10-15 digits.`);
-      } else {
-        mobileNumber = digits;
-      }
-    }
+    const currentCGPA = parseOptionalCGPA(getRawCell(row, fieldToRawKey, 'currentCGPA'));
+    const standingCount = parseOptionalArrearsCount(getRawCell(row, fieldToRawKey, 'standingArrearsCount'));
+    const clearedCount = parseOptionalArrearsCount(getRawCell(row, fieldToRawKey, 'clearedArrearsCount'));
+    const parsedHistory = parseOptionalArrearsCount(getRawCell(row, fieldToRawKey, 'historyArrearsCount'));
+    const historyCount = Math.max(parsedHistory, standingCount + clearedCount);
 
-    const personalEmail = getTrimmedCell(row, fieldToRawKey, 'personalEmail').toLowerCase();
-    if (personalEmail && !EMAIL_REGEX.test(personalEmail)) {
-      rowValidationErrors.push(`Invalid Personal Email '${personalEmail}'.`);
-    }
+    const careerGoalPrimary = normalizeCareerGoal(getRawCell(row, fieldToRawKey, 'careerGoal'));
+    const domainInterest = cleanOptionalText(getRawCell(row, fieldToRawKey, 'domainInterest'));
+    const resumeUrl = cleanOptionalText(getRawCell(row, fieldToRawKey, 'resumeUrl'));
+    const githubProfile = cleanOptionalText(getRawCell(row, fieldToRawKey, 'githubProfile'));
+    const linkedinProfile = cleanOptionalText(getRawCell(row, fieldToRawKey, 'linkedinProfile'));
+    const portfolioUrl = cleanOptionalText(getRawCell(row, fieldToRawKey, 'portfolioUrl'));
+    const trainingRequested = cleanOptionalText(getRawCell(row, fieldToRawKey, 'trainingRequested'));
 
-    const rawCgpa = getTrimmedCell(row, fieldToRawKey, 'currentCGPA');
-    let currentCGPA = 0;
-    if (rawCgpa !== '') {
-      const parsedCgpa = Number(rawCgpa);
-      if (!Number.isFinite(parsedCgpa) || parsedCgpa < 0 || parsedCgpa > 10) {
-        rowValidationErrors.push(`Invalid CGPA '${rawCgpa}'. Must be a number between 0 and 10.`);
-      } else {
-        currentCGPA = Number(parsedCgpa.toFixed(2));
-      }
-    }
+    const skillsArray = parseSkills(getRawCell(row, fieldToRawKey, 'skills'));
+    const achievementItems = parseListItems(getRawCell(row, fieldToRawKey, 'achievementsCertifications'));
+    const projectItems = parseListItems(getRawCell(row, fieldToRawKey, 'projectLinks'));
 
-    const standingRes = parseNonNegativeInt(getTrimmedCell(row, fieldToRawKey, 'standingArrearsCount'), 'Standing Arrears');
-    if (!standingRes.valid) rowValidationErrors.push(standingRes.error);
+    const certifications = achievementItems.map((item) => ({
+      name: item,
+      certificationType: 'Achievement / Certification',
+      issuingOrganization: '',
+      issueDate: '',
+      credentialId: '',
+      credentialUrl: isLikelyUrl(item) ? item : '',
+    }));
 
-    const historyRes = parseNonNegativeInt(getTrimmedCell(row, fieldToRawKey, 'historyArrearsCount'), 'History Arrears');
-    if (!historyRes.valid) rowValidationErrors.push(historyRes.error);
+    const projects = projectItems.map((item, idx) => ({
+      title: isLikelyUrl(item) ? `Project ${idx + 1}` : item,
+      domain: domainInterest || '',
+      role: '',
+      githubLink: isLikelyUrl(item) ? item : '',
+      liveDemoUrl: '',
+      description: isLikelyUrl(item) ? '' : item,
+    }));
 
-    const clearedRes = parseNonNegativeInt(getTrimmedCell(row, fieldToRawKey, 'clearedArrearsCount'), 'Cleared Arrears');
-    if (!clearedRes.valid) rowValidationErrors.push(clearedRes.error);
-
-    const rawDist = getTrimmedCell(row, fieldToRawKey, 'distanceFromCollege');
-    let distanceFromCollege = 0;
-    if (rawDist !== '') {
-      const parsedDist = Number(rawDist);
-      if (!Number.isFinite(parsedDist) || parsedDist < 0) {
-        rowValidationErrors.push(`Invalid Distance '${rawDist}'. Must be a non-negative number.`);
-      } else {
-        distanceFromCollege = parsedDist;
-      }
-    }
-
-    const dobRes = parseExcelDate(getRawCell(row, fieldToRawKey, 'dob'));
-    if (!dobRes.valid) rowValidationErrors.push(dobRes.error);
-
-    const rawGoal = getTrimmedCell(row, fieldToRawKey, 'careerGoal');
-    let careerGoalPrimary = 'Undecided';
-    if (rawGoal) {
-      const mappedGoal = VALID_CAREER_GOALS[rawGoal.toLowerCase()];
-      if (!mappedGoal) {
-        rowValidationErrors.push(`Invalid Career Goal '${rawGoal}'. Use Placement, Higher Studies, Entrepreneurship, or Undecided.`);
-      } else {
-        careerGoalPrimary = mappedGoal;
-      }
-    }
-
-    const mentorEmail = getTrimmedCell(row, fieldToRawKey, 'mentorEmail').toLowerCase();
-    let resolvedMentorId = null;
-    if (mentorEmail) {
-      if (!mentorByEmail.has(mentorEmail)) {
-        rowValidationErrors.push(`Mentor with email '${mentorEmail}' not found.`);
-      } else {
-        resolvedMentorId = mentorByEmail.get(mentorEmail);
-      }
-    }
-
-    if (rowValidationErrors.length > 0) {
-      recordError({
-        rowNum: excelRowNum,
-        name,
-        rollNumber,
-        registerNumber,
-        email,
-        type: 'validation',
-        reason: rowValidationErrors.join(' '),
-      });
-      continue;
-    }
-
-    const gender = getTrimmedCell(row, fieldToRawKey, 'gender');
-    const hostelName = getTrimmedCell(row, fieldToRawKey, 'hostelName');
-    const residentialAddress = getTrimmedCell(row, fieldToRawKey, 'residentialAddress');
-    const domainInterest = getTrimmedCell(row, fieldToRawKey, 'domainInterest');
-    const skillsArray = parseSkills(getTrimmedCell(row, fieldToRawKey, 'skills'));
+    const profileLinks = {
+      ...(githubProfile ? { github: githubProfile } : {}),
+      ...(linkedinProfile ? { linkedin: linkedinProfile } : {}),
+      ...(portfolioUrl ? { portfolio: portfolioUrl } : {}),
+    };
 
     const technicalProfile = {
       ...(domainInterest ? { domainInterest } : {}),
-      ...(skillsArray.length > 0 ? { programmingLanguages: skillsArray } : {}),
+      ...(skillsArray.length > 0 ? { programmingLanguages: skillsArray, upskillInterests: skillsArray } : {}),
+      ...(achievementItems.length > 0 ? { certifications: achievementItems } : {}),
+      ...(projects.length > 0 ? { projects } : {}),
+      ...(Object.keys(profileLinks).length > 0 ? { profileLinks } : {}),
+      ...(portfolioUrl ? { portfolioUrl } : {}),
+      ...(trainingRequested ? { trainingRequested } : {}),
     };
 
-    const standingCount = standingRes.value;
-    const clearedCount = clearedRes.value;
-    const historyCount = Math.max(historyRes.value, standingCount + clearedCount);
+    const mentorEmail = parseOptionalEmail(getRawCell(row, fieldToRawKey, 'mentorEmail'));
+    const resolvedMentorId = mentorEmail && mentorByEmail.has(mentorEmail) ? mentorByEmail.get(mentorEmail) : null;
+
+    const resumeObj = resumeUrl
+      ? {
+          url: resumeUrl,
+          originalName: decodeURIComponent(resumeUrl.split('/').pop().split('?')[0] || 'Resume.pdf'),
+          uploadedAt: new Date().toISOString(),
+        }
+      : {};
+
+    const selfEvaluation = trainingRequested ? { areasForImprovement: trainingRequested } : {};
 
     const profileData = {
       rollNumber,
@@ -526,14 +607,14 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
       name,
       email,
       department,
-      section,
-      batch: batchRes.value,
-      dob: dobRes.value,
+      section: sectionVal,
+      batch: batchVal,
+      dob,
       gender,
       mobileNumber,
       personalEmail,
       residentialAddress,
-      studentCategory: catRes.value,
+      studentCategory: categoryVal,
       hostelName,
       distanceFromCollege,
       mentorId: resolvedMentorId,
@@ -556,10 +637,15 @@ async function processBulkStudentImport({ fileBuffer, originalName, defaultDepar
       technicalProfile,
       technicalSkills: skillsArray,
       skills: skillsArray,
+      certifications,
+      projects,
+      resumeUrl,
+      resume: resumeObj,
+      selfEvaluation,
     };
     profileData.profileCompleteness = computeProfileCompleteness(profileData);
 
-    // 5. Atomic DB transaction: create User + StudentProfile together
+    // 4. Atomic DB transaction: create User + StudentProfile together
     try {
       const tempPassword = DEFAULT_STUDENT_TEMP_PASSWORD;
       const salt = await bcrypt.genSalt(10);
@@ -644,6 +730,6 @@ module.exports = {
   processBulkStudentImport,
   normalizeBatch,
   normalizeCategory,
-  parseExcelDate,
+  normalizeCareerGoal,
   parseSkills,
 };
